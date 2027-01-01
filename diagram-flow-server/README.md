@@ -37,7 +37,7 @@ docker compose down                       # 停止并删除容器（数据卷保
 |---|---|---|
 | `HOST` | `127.0.0.1` | 仅监听本机，由反代/网关对外 |
 | `PORT` | `3100` | 服务端口 |
-| `API_TOKEN` | 空（不鉴权） | 设置后所有 `/api/*`（除 `/api/health`）需带 `X-API-Token` |
+| `API_TOKEN` | 空（不鉴权） | 设置后所有 `/api/*`（除 `/api/health`、`/api/version`）需带 `X-API-Token` |
 | `DATA_DIR` | `./data` | `file` / `sqlite` 驱动的数据目录（图纸、凭据、审计） |
 | `CREDENTIAL_KEY` | 空（明文，启动告警） | 凭据静态加密密钥：32 字节（64 位十六进制或 base64，生成 `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`）。设置后凭据以 AES-256-GCM 密文（`enc:v1:` 前缀）落盘，三个驱动统一生效；旧明文在首次启动时原地迁移；密钥错误/缺失时读取密文返回 500；丢失密钥需重新录入凭据 |
 | `STORE_DRIVER` | `file` | `file` / `sqlite` / `postgres`（`postgresql` 等价） |
@@ -76,7 +76,8 @@ docker compose down                       # 停止并删除容器（数据卷保
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /api/health` | 健康检查（无需令牌），返回 `{ ok, service, auth, driver, credentials }`；`credentials` 为 `encrypted` 或 `plaintext` |
+| `GET /api/health` | 健康检查（无需令牌），返回 `{ ok, service, version, auth, driver, credentials }`；`version` 取自单一版本源 `../VERSION`，`credentials` 为 `encrypted` 或 `plaintext` |
+| `GET /api/version` | 版本信息（无需令牌），返回 `{ name, version, service }`，供部署核对前后端版本 |
 | `GET /api/sites` | 站点汇总：`[{ id, name, drawings, updatedAt }]` |
 | `GET /api/drawings` | 图纸列表（含 `site` / `currentVersion` / `releaseVersion`）；`?site=` 或 `X-Site` 过滤站点 |
 | `POST /api/drawings` | 新建 v1，body `{name, data, note, site?}`；落库前强制脱敏 |

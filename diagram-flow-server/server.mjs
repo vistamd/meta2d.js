@@ -1,5 +1,6 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DrawingStore, assertSafeId } from './lib/store.mjs';
@@ -7,6 +8,11 @@ import { SqliteStore } from './lib/sqlite-store.mjs';
 import { PostgresStore } from './lib/postgres-store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const VERSION_FILE = path.join(__dirname, '../VERSION');
+// 与前端构建共用单一版本源 df-src/VERSION，缺失时回退后端包版本
+const APP_VERSION = fs.existsSync(VERSION_FILE)
+  ? fs.readFileSync(VERSION_FILE, 'utf8').trim()
+  : JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version;
 const DEFAULT_DATA_DIR = path.join(__dirname, 'data');
 const MAX_BODY = 10 * 1024 * 1024;
 
@@ -121,7 +127,7 @@ export function createServer(options = {}) {
       if (!pathname.startsWith('/api/')) {
         return send(res, 404, { error: 'Not found' }, headers);
       }
-      if (apiToken && pathname !== '/api/health') {
+      if (apiToken && pathname !== '/api/health' && pathname !== '/api/version') {
         if (!tokenMatch(req.headers['x-api-token'], apiToken)) {
           return send(res, 401, { error: 'Unauthorized: invalid X-API-Token' }, headers);
         }
@@ -130,9 +136,17 @@ export function createServer(options = {}) {
         return send(res, 200, {
           ok: true,
           service: 'diagram-flow-store',
+          version: APP_VERSION,
           auth: !!apiToken,
           driver: store.driver || 'file',
           credentials: store.credentialsEncrypted ? 'encrypted' : 'plaintext',
+        }, headers);
+      }
+      if (pathname === '/api/version' && req.method === 'GET') {
+        return send(res, 200, {
+          name: 'YWCS 组态设计器',
+          version: APP_VERSION,
+          service: 'diagram-flow-store',
         }, headers);
       }
 
@@ -325,7 +339,7 @@ export async function start(options = {}) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   start()
     .then(({ server, host, port, store }) => {
-      console.log(`[diagram-flow-store] listening http://${host}:${port} (driver=${store.driver}, credentials=${store.credentialsEncrypted ? 'encrypted' : 'plaintext'})`);
+      console.log(`[diagram-flow-store] v${APP_VERSION} listening http://${host}:${port} (driver=${store.driver}, credentials=${store.credentialsEncrypted ? 'encrypted' : 'plaintext'})`);
       if (store.migratedCredentials) {
         console.log(`[diagram-flow-store] migrated ${store.migratedCredentials} legacy plaintext credential(s) to encrypted`);
       }

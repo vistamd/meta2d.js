@@ -2,16 +2,41 @@ import { defineConfig } from 'vite';
 import vue from '@vitejs/plugin-vue';
 import vueJsx from '@vitejs/plugin-vue-jsx';
 import * as path from 'path';
-import pkg from './package.json';
+import * as fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
+
+// 单一版本源：df-src/VERSION（由 scripts/version.mjs 同步三包与 CHANGELOG）
+const ROOT = path.resolve(__dirname, '..');
+const APP_VERSION = fs.readFileSync(path.join(ROOT, 'VERSION'), 'utf8').trim();
+const GIT_SHA = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: ROOT, encoding: 'utf8' });
+const APP_SHA = GIT_SHA.status === 0 ? String(GIT_SHA.stdout || '').trim() || 'unknown' : 'unknown';
+const APP_BUILD = `${new Date().toISOString().slice(0, 10)} · ${APP_SHA}`;
 
 // https://vitejs.dev/config/
 export default defineConfig({
   // 子路径部署时通过 VITE_BASE_PATH 覆盖，例如 /hmi/
   base: process.env.VITE_BASE_PATH || '/',
   define: {
-    __APP_VERSION__: JSON.stringify(pkg.version),
+    __APP_VERSION__: JSON.stringify(APP_VERSION),
+    __APP_BUILD__: JSON.stringify(APP_BUILD),
   },
   plugins: [
+    (() => {
+      let outDir = path.resolve(__dirname, 'dist');
+      return {
+        name: 'ywcs-version-manifest',
+        configResolved(config: { build: { outDir: string } }) {
+          outDir = path.resolve(__dirname, config.build.outDir);
+        },
+        closeBundle() {
+          fs.mkdirSync(outDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(outDir, 'version.json'),
+            JSON.stringify({ name: 'YWCS 组态设计器', version: APP_VERSION, build: APP_BUILD, gitSha: APP_SHA }, null, 2) + '\n'
+          );
+        },
+      };
+    })(),
     vue({
       template: {
         compilerOptions: {

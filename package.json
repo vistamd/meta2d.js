@@ -6,7 +6,12 @@
   "main": "index.js",
   "scripts": {
     "build": "pnpm -r build && node scripts/fix-worker-paths.mjs",
-    "start": "vite ./examples/base --open"
+    "start": "vite ./examples/base --open",
+    "version:show": "node scripts/version.mjs show",
+    "version:check": "node scripts/version.mjs check",
+    "version:set": "node scripts/version.mjs set",
+    "version:bump": "node scripts/version.mjs bump",
+    "version:tag": "node scripts/version.mjs tag"
   },
   "keywords": [
     "le5le",

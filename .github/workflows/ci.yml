@@ -8,6 +8,9 @@ on:
       - 'diagram-flow-server/**'
       - 'e2e/**'
       - 'packages/**'
+      - 'scripts/**'
+      - 'VERSION'
+      - 'CHANGELOG.md'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
       - '.github/workflows/ci.yml'
@@ -17,6 +20,9 @@ on:
       - 'diagram-flow-server/**'
       - 'e2e/**'
       - 'packages/**'
+      - 'scripts/**'
+      - 'VERSION'
+      - 'CHANGELOG.md'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
       - '.github/workflows/ci.yml'
@@ -72,6 +78,9 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Verify version consistency
+        run: node scripts/version.mjs check
 
       - name: Backend unit tests (file / sqlite / postgres)
         run: pnpm --filter diagram-flow-store test

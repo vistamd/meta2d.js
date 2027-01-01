@@ -306,11 +306,11 @@ const npmUrl = (pkg: string): string => {
   // 开发阶段：映射到源码
   if (import.meta.env.DEV) {
     pkg = pkg.replaceAll('@meta2d/', '');
-    return `/npm/${pkg}/index.ts`;
+    return `${import.meta.env.BASE_URL}npm/${pkg}/index.ts`;
   }
 
   // 生产阶段：单独编译打包到dist/npm目录下
-  return `/npm/${'@meta2d/echarts'.replace(/\//g, '_')}.js`;
+  return `${import.meta.env.BASE_URL}npm/${'@meta2d/echarts'.replace(/\//g, '_')}.js`;
 };
 
 const newFile = () => {
@@ -535,8 +535,8 @@ const handlePreview = async () => {
     windowSize.height = height * scale;
 
     const previewUrl = drawingId
-      ? `/view?drawingId=${encodeURIComponent(drawingId)}&release=1`
-      : `/view?name=${encodeURIComponent(name)}`;
+      ? `${import.meta.env.BASE_URL}view?drawingId=${encodeURIComponent(drawingId)}&release=1`
+      : `${import.meta.env.BASE_URL}view?name=${encodeURIComponent(name)}`;
 
     const features = [
       `width=${windowSize.width}`,

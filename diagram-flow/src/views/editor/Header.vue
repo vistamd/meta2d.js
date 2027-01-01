@@ -177,7 +177,7 @@
   <t-dialog v-model:visible="fileListDialogVisible" :title="$t('打开文件')" :footer="false" width="600px">
     <div class="file-list">
       <div v-for="(item, i) in currentPageMetadata" :key="i" class="file-item" @click="open(currentPageFiles[i]?.data)">
-        <img :src="thumbnailUrls.get(item.name) || '/brand-logo.svg'" alt="file" class="file-thumbnail" />
+        <img :src="thumbnailUrls.get(item.name) || `${baseUrl}brand-logo.svg`" alt="file" class="file-thumbnail" />
         <div class="file-item-info">
           <span>{{ item.name }}</span>
           <span class="file-item-time">
@@ -212,7 +212,7 @@
         <BrandLogo :size="44" />
         <div>
           <div class="about-name">{{ BRAND.name }}</div>
-          <div class="about-ver">v{{ appVersion }}<template v-if="BRAND.company"> · {{ BRAND.company }}</template></div>
+          <div class="about-ver">v{{ appVersion }} · {{ appBuild }}<template v-if="BRAND.company"> · {{ BRAND.company }}</template></div>
         </div>
       </div>
       <p class="about-desc">
@@ -260,6 +260,8 @@ import { emitter } from './services/emitter';
 import BrandLogo from '../../components/BrandLogo.vue';
 import { BRAND, UPSTREAM } from '../../brand';
 const appVersion = __APP_VERSION__;
+const appBuild = __APP_BUILD__;
+const baseUrl = import.meta.env.BASE_URL;
 const aboutVisible = ref(false);
 const { selections } = useSelection();
 
@@ -514,7 +516,7 @@ const deletaThumbnailUrl = (name: string) => {
 const getThumbnailUrl = () => {
   currentPageFiles.value.forEach((item: any, index: number) => {
     if (!item || !item.thumbnail) {
-      return '/brand-logo.svg';
+      return `${baseUrl}brand-logo.svg`;
     }
     const name = currentPageMetadata.value[index].name;
     if (thumbnailUrls.value.has(name)) {

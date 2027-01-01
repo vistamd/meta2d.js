@@ -42,6 +42,8 @@ node run-all.mjs hot-update-e2e stress   # 只跑指定套件，可任意组合�
 | PostgreSQL 存储 | `pg-e2e.mjs` | 后端 3114 + 外部 PostgreSQL（默认 Docker `127.0.0.1:5600`，或 `DATABASE_URL`；无连接串时回退临时实例随机端口） | 与「存储与审计」同一套 20 项断言，`STORE_DRIVER=postgres`；设置 `DATABASE_URL` 时连接外部库（如 `docker compose up -d` 启动的 `postgres:16-alpine`），每次使用独立 `PGSCHEMA`，结束 `DROP SCHEMA ... CASCADE`；未设置时由 `lib/pg-temp.mjs` 用本机 PostgreSQL 程序 `initdb` 启动临时实例（trust 认证、独立目录，结束停止并删除） |
 | 单点位静默 | `silent-e2e.mjs` | TCP 1888 / WS 9006 / HTTP 9106 / 后端 3115 / 静态 5195 / CDP 9228 | 带认证 Broker；同源两点位只推主点位 → 超过 `staleTimeoutMs` 后数据源仍在线、仅静默点位图元覆盖「点位静默」、HUD 显示 1 点位静默 → 恢复推送消失 → 全部停推转数据源级「数据超时」→ 恢复在线 |
 | 规模压测 | `stress.mjs` | TCP 1887 / WS 9005 / HTTP 9105 / 后端 3113 / 静态 5194 / CDP 9227 | 50 图 × 200 点位：种子批量写入、列表/当前版/发布版读取、更新与同图并发乐观锁、发布、50 路元数据轮询（模拟 50 个运行页）；浏览器单图 200 点位加载、20Hz × 1s 突发推数与单帧端到端延迟 |
+| 部署演练（P0-1） | `deploy-rehearsal.mjs` | HTTPS 8443 / 后端 3115 / TCP 18835 / WS 19005 / 状态 19105 / CDP 9229 / Nginx 容器 | 自签 CA + `nginx:1.27-alpine` + `/hmi/` 子路径构建；校验 CA 链、SPA 刷新、API/WSS 反代、根路径隔离、带认证 WSS 推数与混合内容（12 项，结果写 `outputs/deploy-rehearsal-report.json`） |
+| 备份恢复演练（P0-2） | `backup-restore-e2e.mjs` | 后端 3121/3122/3123 / TCP 18841 / Docker PG 5600 | 三驱动写入 2 站点 2 图纸 3 版本 + 2 条密文凭据 + 7 条审计 → 备份（`$DATA_DIR` 冷备 / `pg_dump -n <schema>`）→ 清空/DROP SCHEMA → 恢复 → 快照与密文字节一致、凭据解密联调、错误密钥拒绝（28 项，结果写 `outputs/backup-restore-e2e-report.json`） |
 
 > 端口固定用于复现报告中的数值；同一时间只应运行一个套件（`run-all.mjs` 已顺序执行）。`e2e.mjs` 默认占用 TCP 1883 / WS 9001 / 状态 9101，若被本机其他 Broker（如 EMQX 容器）占用，可用 `E2E_TCP_PORT` / `E2E_WS_PORT` / `E2E_STATUS_PORT` 覆盖后单独运行。
 
@@ -57,6 +59,27 @@ node run-all.mjs hot-update-e2e stress   # 只跑指定套件，可任意组合�
 
 > 推荐使用 Docker 实例：`cd ../diagram-flow-server && docker compose up -d`（`postgres:16-alpine`，仅绑定 `127.0.0.1:5600`，可用 `PG_HOST_PORT` 覆盖宿主机端口），随后设置 `DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5600/diagram_flow` 运行 `test:pg` / `stress:pg`。未设置 `DATABASE_URL` 时回退为本机临时实例：优先使用 `PG_BIN` 指向的 bin 目录，否则探测常见安装路径（Windows `C:/Program Files/PostgreSQL/*/bin`、macOS Homebrew/Postgres.app、Linux `/usr/lib/postgresql/*/bin`）与 `PATH`；都没有时请改用 Docker 或外部连接串。两条路径都不影响本机已有 PostgreSQL 服务。
 
+## 部署演练（P0-1）
+
+本机复现 HTTPS/WSS + 子路径 `/hmi/` + Nginx 反代（自签证书，需 Docker）：
+
+```bash
+# Git Bash / MSYS 环境需 MSYS_NO_PATHCONV=1，避免 /hmi/ 被转换成 Windows 路径
+cd df-src
+MSYS_NO_PATHCONV=1 VITE_BASE_PATH=/hmi/ pnpm --filter diagram-flow build
+pnpm --filter diagram-flow-e2e deploy:rehearsal
+```
+
+脚本自行生成自签 CA 与服务器证书、启动隔离 Broker/后端/Nginx/Chrome，执行 12 项断言并输出 `outputs/deploy-rehearsal-report.json` 与 `outputs/deploy-rehearsal-screenshot.png`。演练结束后须重新以默认 `VITE_BASE_PATH` 构建 `dist`，再运行常规 E2E。详见 `outputs/部署演练报告.md`。
+
+## 备份恢复演练（P0-2）
+
+```bash
+pnpm --filter diagram-flow-e2e test:backup
+```
+
+脚本自动检测并启动 Docker PostgreSQL（若未运行），对 file/sqlite/postgres 依次执行备份→清空→恢复→全量快照与凭据解密校验，结束后清理演练 schema。详见 `outputs/备份恢复演练报告.md`。
+
 ## 文件
 
 - `lib/harness.mjs`：Chrome 探测（`CHROME_PATH` → 各平台默认路径 → PATH）、无头启动、CDP 客户端、等待与报告工具
@@ -67,6 +90,9 @@ node run-all.mjs hot-update-e2e stress   # 只跑指定套件，可任意组合�
 - `lib/pg-temp.mjs`：临时 PostgreSQL 实例（initdb + 随机端口 postgres 子进程，未设 `DATABASE_URL` 时的回退方案，退出清理；Docker 方式见 `../diagram-flow-server/docker-compose.yml`）
 - `e2e.mjs` / `delivery-e2e.mjs` / `link-e2e.mjs` / `hot-update-e2e.mjs` / `store-e2e.mjs` / `silent-e2e.mjs` / `stress.mjs`
 - `pg-e2e.mjs` / `pg-stress.mjs`：PostgreSQL 驱动调度（`DATABASE_URL` 外部库或临时实例，执行后清理 schema/实例）
+- `deploy-rehearsal.mjs` / `deploy-rehearsal.conf`：HTTPS/WSS + 子路径 `/hmi/` 部署演练与 Nginx 模板（不纳入默认 `run-all.mjs`，需先以 `VITE_BASE_PATH=/hmi/` 构建 `dist`）
+- `backup-restore-e2e.mjs`：三驱动备份恢复演练（不纳入默认 `run-all.mjs`；PostgreSQL 用独立 `PGSCHEMA`，结束清理）
+- `acceptance-precheck.mjs` / `c3-brand-check.mjs`：验收清单 C/D 本机预检（12 项实测 + 9 项证据复核）与 `VITE_BRAND_NAME` 品牌覆盖专项实测；结果写 `outputs/acceptance-precheck-report.json`、`outputs/c3-brand-check-report.json`，详见 `outputs/验收预检报告.md` 与 `outputs/客户验收签认清单.md`
 
 ## CI
 

@@ -33,11 +33,11 @@ const npmUrl = (pkg: string): string => {
   // 开发阶段：映射到源码
   if (import.meta.env.DEV) {
     pkg = pkg.replaceAll('@meta2d/', '');
-    return `/npm/${pkg}/index.ts`;
+    return `${import.meta.env.BASE_URL}npm/${pkg}/index.ts`;
   }
 
   // 生产阶段：单独编译打包到dist/npm目录下
-  return `/npm/${'@meta2d/echarts'.replace(/\//g, '_')}.js`;
+  return `${import.meta.env.BASE_URL}npm/${'@meta2d/echarts'.replace(/\//g, '_')}.js`;
 };
 
 /** 热更新轮询间隔：URL ?poll=ms（便于联调/测试）优先，其次构建期 VITE_RELEASE_POLL_MS，默认 5000ms */

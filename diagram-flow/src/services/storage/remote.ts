@@ -5,7 +5,10 @@
  */
 import { injectCredentials } from '../sanitize';
 
-const API_BASE = String((import.meta as any).env?.VITE_DRAWING_API || '').replace(/\/$/, '');
+// 默认随 VITE_BASE_PATH 走同源子路径（如 /hmi/api）；VITE_DRAWING_API 可显式覆盖（含跨域后端）
+const API_BASE = String(
+  (import.meta as any).env?.VITE_DRAWING_API ?? (import.meta as any).env?.BASE_URL ?? ''
+).replace(/\/$/, '');
 
 export interface RemoteDrawingMeta {
   id: string;

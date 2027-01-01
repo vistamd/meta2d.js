@@ -15,7 +15,11 @@
     "test:store": "node store-e2e.mjs",
     "test:silent": "node silent-e2e.mjs",
     "test:pg": "node pg-e2e.mjs",
-    "stress:pg": "node pg-stress.mjs"
+    "stress:pg": "node pg-stress.mjs",
+    "deploy:rehearsal": "node deploy-rehearsal.mjs",
+    "test:backup": "node backup-restore-e2e.mjs",
+    "test:precheck": "node acceptance-precheck.mjs",
+    "test:c3": "node c3-brand-check.mjs"
   },
   "dependencies": {
     "aedes": "^0.51.3",
