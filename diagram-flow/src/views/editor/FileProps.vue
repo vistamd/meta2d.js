@@ -158,6 +158,9 @@
         </div>
       </div>
     </t-tab-panel>
+    <t-tab-panel :value="3" :label="$t('数据')" class="panel">
+      <DatasourcePanel />
+    </t-tab-panel>
   </t-tabs>
 </template>
 
@@ -166,6 +169,7 @@ import { onMounted, ref, toRaw } from 'vue';
 
 import { ArrowLeftRight1Icon } from 'tdesign-icons-vue-next';
 
+import DatasourcePanel from './components/DatasourcePanel.vue';
 import { presetPalettes, defalutStyles } from './services/const';
 import { Meta2d } from '@meta2d/core';
 import { emitter } from './services/emitter';

@@ -25,5 +25,5 @@
   },
   "author": "le5le.com",
   "license": "MIT",
-  "packageManager": "pnpm@12.16.1"
+  "packageManager": "pnpm@10.13.1"
 }

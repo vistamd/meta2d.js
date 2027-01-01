@@ -9,8 +9,6 @@ export const dropFns: {
   [key: string]: (pens: Pen[]) => any;
 } = {};
 
-export const registeredPenTypes = new Set<string>();
-
 // 以下为生命周期函数
 // ------------------------
 // 图元加载到画布时的初始化函数
@@ -75,10 +73,6 @@ export const toPngFns: {
 // 通知图元改变主题
 export const changeThemeFns: {
   [key: string]: (meta2d: any, pen: Pen, params: any) => void;
-} = {};
-
-export const localeChangeFns: {
-  [key: string]: (meta2d: any, pen: Pen) => void;
 } = {};
 
 // 图元销毁

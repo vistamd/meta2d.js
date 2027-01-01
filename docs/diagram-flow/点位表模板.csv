@@ -1,0 +1,7 @@
+﻿序号,系统,位号,测点名称,数据点key(key),数据类型(type),单位,数据源ID,主题/地址(topic/url),绑定图元ID,写入属性,告警/显示规则,备注
+1,一次网,TE101,一次供水温度,TE101,float,℃,plc,heating/data/station/telemetry,T101,text,≥95 红底白字；≥80 橙底；其余常态色,对应 MQTT 消息字段 TE101
+2,一次网,PT101,一次供水压力,PT101,float,MPa,plc,heating/data/station/telemetry,P101,text,∈[0.2\,0.42) 红底白字；其余常态色,
+3,补水定压,LT101,补水箱液位,LT101,float,%,plc,heating/data/station/telemetry,L101,text,只显示数值,可另绑液位百分比图元
+4,一次网,P101RUN,一次循环泵运行,P101RUN,boolean,-,plc,heating/data/station/telemetry,PUMP1,,1 运行 / 0 停止,离散量切勿加随机噪声
+5,一次网,P102RUN,二次循环泵运行,P102RUN,boolean,-,plc,heating/data/station/telemetry,PUMP2,,1 运行 / 0 停止,
+6,,,,,,,,,,,,

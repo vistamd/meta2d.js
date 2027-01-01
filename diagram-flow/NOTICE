@@ -1,0 +1,10 @@
+diagram-flow — 组态设计器（本仓库二次开发部分）
+
+本目录基于 Meta2d.js 开源项目（https://github.com/le5le-com/meta2d.js）改造，
+原项目版权声明：Copyright (c) le5le. http://le5le.com
+许可：MIT License，完整许可文本见仓库根目录 ../LICENSE。
+
+依 MIT 许可要求，本目录的分发物（源码或构建产物）须随附上述版权声明与许可文本。
+界面品牌标识、文案与新增功能代码不包含 Meta2d.js 的商标或 Logo 素材。
+
+第三方组件（运行依赖及其传递依赖）的版本、许可与版权行见 THIRD-PARTY-NOTICES.md。

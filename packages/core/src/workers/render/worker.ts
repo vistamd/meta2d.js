@@ -1,16 +1,12 @@
 import { PlayState, WorkerMessage } from '../../types';
-import { addLocale, setLocale } from '../../locale';
 import { penDefines } from '../../diagrams';
 import { setVectors } from '../../models/vector/store';
 import { onVectorImageLoad } from '../../diagrams/base/vector';
 import { fillDefaultAnchors } from '../../diagrams/base';
-import { setEachDrawHost } from '../../diagrams/base/each';
-import { renderScrollbar } from './scrollbar';
 import { renderLineGradientPath } from '../../diagrams/line/gradient';
 import {
   lineAnimationArrow,
   lineAnimationBeads,
-  lineAnimationBreath,
   lineAnimationDefault,
   lineAnimationDot,
   lineAnimationElement,
@@ -33,8 +29,6 @@ import {
   expandRect,
   flipRender,
   getAllChildren,
-  getAncestorClipRects,
-  isClipContainer,
   getFont,
   getRectOfPoints,
   GradientType,
@@ -57,19 +51,11 @@ import {
   translateRect,
 } from '../../models';
 import { Options } from '../../types';
-import { deepClone, hasText, pSBC, setter } from '../../utils';
+import { deepClone, pSBC } from '../../utils';
 import { loadIconfonts } from '../utility/iconfont';
 import { createFontRedraw, loadFontFaceCss } from '../utility/fonts';
 import { fetchImage } from '../utility/image';
 import { probe } from '../../perf/probe';
-import { AnimationTextLayoutKeys } from '../../const/group';
-import {
-  applyDynamicWorkerMessage,
-  clearDynamicStates,
-  DynamicDrawEnv,
-  sweepDynamicStates,
-  testDynamicDraw,
-} from '../../dynamic/runtime';
 
 let options: Options = {};
 
@@ -85,11 +71,6 @@ let penMap: Map<string, Pen> = new Map(); // 保存原始最完整的pen属性�
 let images = {};
 
 let inViewPenIds: any[] = [];
-
-/** 轨道线的绘制参数：中心 x、y，水平、垂直半轴，旋转弧度，线宽，颜色 */
-type OrbitLine = [number, number, number, number, number, number, string];
-/** 有环绕动画的图元 id，以及画布上现有的轨道线（没有显示时为 undefined） */
-const orbitLines = new Map<string, OrbitLine | undefined>();
 
 // ── M7a（PanBlit）第 1 步的量测状态，详见文档 §2「M7a · 平移只搬运不重算」 ──
 /**
@@ -178,7 +159,6 @@ let lineAnimationDraws: {
   [LineAnimationType.Icon]: lineAnimationIcon,
   [LineAnimationType.Pen]: lineAnimationPen,
   [LineAnimationType.Element]: lineAnimationElement,
-  [LineAnimationType.Breath]: lineAnimationBreath,
 };
 
 let animateTimer: number | null = null;
@@ -197,8 +177,6 @@ const workerFns: { [key: number]: Function } = {
   [WorkerMessage.AddPath]: onAddPath,
   [WorkerMessage.AddVectors]: onAddVectors,
   [WorkerMessage.UpdateView]: onUpdateView,
-  [WorkerMessage.Render]: fullRepaintView,
-  [WorkerMessage.Locale]: onLocale,
   [WorkerMessage.Hover]: onHover,
   [WorkerMessage.Active]: onActive,
   [WorkerMessage.Patch]: onPatch,
@@ -215,8 +193,6 @@ const workerFns: { [key: number]: Function } = {
   [WorkerMessage.Destory]: onDestory,
   [WorkerMessage.FontLoad]: onFontLoad,
   [WorkerMessage.PerfProbe]: onPerfProbe,
-  [WorkerMessage.DynamicComponent]: onDynamicComponent,
-  [WorkerMessage.DynamicComponentTest]: onDynamicComponentTest,
 };
 
 /** 上一条消息处理完的时刻，用于量消息之间的空档（见下） */
@@ -230,8 +206,6 @@ let lastExit = 0;
 let renderTag: number | string = '';
 
 function dispatchMessage(e: MessageEvent) {
-  // 任何消息都可能改变图元几何 / 视口：动态组件动画的重叠图元缓存失效
-  dcEpoch++;
   // 第六十六轮：攒着的 Patch（见 deferPatch）必须在任何别的消息碰画布之前画掉，保证先后次序不变；
   // Patch 自己在 onPatch 里决定合并还是先冲掉再画
   if (pendingPatch && e.data.action !== WorkerMessage.Patch) {
@@ -274,9 +248,7 @@ self.onmessage = (e: MessageEvent) => {
     action !== WorkerMessage.Init &&
     action !== WorkerMessage.Data &&
     action !== WorkerMessage.Destory &&
-    action !== WorkerMessage.FontLoad &&
-    action !== WorkerMessage.DynamicComponent &&
-    action !== WorkerMessage.DynamicComponentTest
+    action !== WorkerMessage.FontLoad
   ) {
     if (
       !dataGeneration &&
@@ -334,8 +306,6 @@ function registerDefault() {
   }
 }
 registerDefault();
-// each 按实例表绘制模板：需要 render 的 penMap 和绘制函数（penMap 打开图纸时会整体替换，用 getter 取）
-setEachDrawHost({ penMap: () => penMap, renderPens: (ctx, pens) => renderPens(ctx, pens) });
 
 function onInit(e: MessageEvent) {
   options = e.data.options || {};
@@ -399,16 +369,6 @@ function onOption(e: MessageEvent) {
   patchPens = [];
 }
 
-function onLocale(e: MessageEvent) {
-  setLocale(e.data.locale);
-  addLocale(e.data.locale, e.data.translations || {});
-  for (const pen of penMap.values()) {
-    pen.textLines = undefined;
-    pen.textBox = undefined;
-  }
-  if (ctx) fullRepaintView();
-}
-
 async function onRegisterPen(e: MessageEvent) {
   // 注册图元
   const { penDefines } = await import(/* @vite-ignore */ e.data.path);
@@ -437,16 +397,12 @@ async function onRegisterPen(e: MessageEvent) {
 function onData(e: MessageEvent) {
   const generation = ++dataGeneration;
   penMap.clear();
-  orbitLines.clear();
   lastInActivePens = undefined;
   lastActiveBoundary = undefined;
   lastHoverPens && (lastHoverPens.length = 0);
   inViewPenIds = [];
 
   cancalAnimation();
-  // 换图纸：动态组件实例状态与动画全部重置（组件定义保留，由主线程按新图纸 reset）
-  clearDynamicStates(dcEnv);
-  dcStopAnimation();
 
   setVectors(e.data.data.vectors);
   if (e.data.data.pens) {
@@ -457,15 +413,14 @@ function onData(e: MessageEvent) {
     maxInkPad = 0;
     data.pens.forEach((pen: Pen) => {
       // 计算文字坐标
-      hasText(pen.text) && calcTextRect(pen);
+      pen.text && calcTextRect(pen);
 
       penMap.set(pen.id, pen);
       trackInkPad(pen);
-      trackOrbit(pen);
     });
 
     images = {};
-    // gifs 按 URL 缓存帧数据，不清空以支持跨图纸复用
+    gifs = {};
     penBoundarys = {};
     gifPlayers = {};
     hoverId = undefined;
@@ -503,13 +458,10 @@ function onData(e: MessageEvent) {
 function onDataChunk(e: MessageEvent) {
   fillDefaultAnchors(e.data.pens, e.data.defaultAnchors);
   for (const pen of e.data.pens as Pen[]) {
-    hasText(pen.text) && calcTextRect(pen);
+    pen.text && calcTextRect(pen);
     penMap.set(pen.id, pen);
     trackInkPad(pen);
-    trackOrbit(pen);
   }
-  // 环绕目标可能在这一批才到
-  refreshOrbitLines();
   self.postMessage({ action: WorkerMessage.DataChunkDone, from: 'render', loadSeq: e.data.loadSeq });
 }
 
@@ -1159,7 +1111,7 @@ function tryPanBlit(d: any, resized: boolean): boolean {
   // ⇒ 视口和文档级选项都和上一次画的时候一样，画布上的像素**已经是对的**。
   //
   // 前提是「`UpdateView` 不会捎带**需要重绘**的变化」。发往 render worker 的 `UpdateView`
-  // 常规发送点是 calc 的 `onResize` / `onData` / `onTranslateScale`
+  // 全工程只有 calc 的三个发送点：`onResize` / `onData` / `onTranslateScale`
   // （calc 的 `onOption` **不发** —— 别照着旧注释找）。逐条核：
   //   · `onTranslateScale`：纯视口，正是这条要跳的；
   //   · `onResize`：`resize` 在上面的阶梯里排在 `zero` 之前，走不到这里；
@@ -1168,8 +1120,9 @@ function tryPanBlit(d: any, resized: boolean): boolean {
   //     **依赖一个投递顺序**：`meta2d.ts` 里 Data 先发 renderWorker 再发 calcWorker，
   //     而 calc 那条 `UpdateView` 还要绕一趟主线程才到 render ⇒ render 的 `onData`
   //     必定在前。谁要是把那两次 postMessage 调了个个儿，这条就不成立了。
-  // 分批加载的 `onDataChunk` 通过 repaint 标记使旧像素作废；其他内容变化走 `Patch` / `RenderAnimation`。
-  // 强制全量重绘应调用 `Meta2d.render()`，通过独立 `Render` 消息直接走 fullRepaintView，不能借用 UpdateView。
+  // 图元内容的其他变化走 `Patch` / `RenderAnimation`，各自带自己的重绘。
+  // 万一以后有人把 `UpdateView` 当成「重画一切」的信号来用，症状是**画面停止更新**，
+  // 那就是这里要先改。
   //
   // **不许动 paintedX/Y**：位移舍入成 0 不等于真的没动（|trueX − paintedX| < 0.5）。
   // 若每次都把 paintedX 追平到 trueX，像素留在原地而参照点一路爬，亚像素误差就会
@@ -1321,8 +1274,10 @@ function sampleViewTrip(e: MessageEvent) {
 }
 
 /**
- * 清屏并全量重绘当前视口，供视口慢路径、像素审计和公开 render() 共用。
- * Render 消息直接调用此函数，不经过 tryPanBlit，也不发送视口背压回执。
+ * 全量重绘当前视口 —— 慢路径的那一段，一字未改，只是抽成了函数。
+ *
+ * 抽它只为一个目的：让像素审计的基准和真实的慢路径是**同一段代码**。
+ * 基准要是另写一份，比出来的差异就说不清是「快路径错了」还是「两份基准本来就不一样」。
  */
 function fullRepaintView() {
   resetRender();
@@ -1332,7 +1287,6 @@ function fullRepaintView() {
 
   patchPens.length = 0;
   if (!inViewPenIds.length) {
-    renderOrbitLines(ctx);
     return;
   }
   inViewPenIds.forEach((id: string) => {
@@ -1499,7 +1453,6 @@ function onPatch(e: MessageEvent) {
     flushPatches();
     try {
       onPatchBody(e);
-      refreshOrbitLines();
     } finally {
       // 回执必须发出去，哪怕上面抛错：主线程收不到就停发 setValue（虽有超时兜底，但会卡 1 秒）
       e.data.ackSeq != undefined && postPatchRendered([e.data.ackSeq]);
@@ -1860,7 +1813,6 @@ function flushPatches() {
     const all = coverGrownText(list, p.rects);
     const rects = visibleClipRects(p.rects);
     rects.length && drawMergedAnim(visiblePens(all), rects, '4m');
-    refreshOrbitLines();
   } finally {
     p.acks.length && postPatchRendered(p.acks);
   }
@@ -1925,14 +1877,7 @@ function applyPatchState(d: any) {
     if (!pen) {
       return;
     }
-    const { pathVals, ...rest } = item;
-    Object.assign(pen, rest);
-    // 路径型属性（如 data.0.value）按路径写入 render 自己的图元副本
-    if (pathVals) {
-      for (const key in pathVals) {
-        setter(pen, key, pathVals[key]);
-      }
-    }
+    Object.assign(pen, item);
 
     if (('lineSmooth' in item || item.anchors) && pen.calculative) {
       delete pen.calculative.lineSegments;
@@ -1942,13 +1887,12 @@ function applyPatchState(d: any) {
     // 合并时不画 ⇒ 它只会让全局的 patchPens 越攒越长，删掉
 
     // 计算文字坐标
-    if (hasText(item.text) || (hasText(pen.text) && item.patchFlag & PatchFlag.Rect)) {
+    if (item.text || (pen.text && item.patchFlag & PatchFlag.Rect)) {
       pen.textLines = undefined; // 清除文字行缓存
       pen.textBox = undefined; // 清除文字范围缓存
       calcTextRect(pen);
     }
     trackInkPad(pen);
-    trackOrbit(pen);
   });
   d.add?.forEach((item: Pen) => {
     penMap.set(item.id, item);
@@ -1956,8 +1900,8 @@ function applyPatchState(d: any) {
     // 计算文字坐标
     item.text && calcTextRect(item);
     trackInkPad(item);
-    trackOrbit(item);
   });
+
 }
 
 function onPatchBody(e: MessageEvent) {
@@ -2042,7 +1986,6 @@ function onPatchBody(e: MessageEvent) {
   }
 }
 
-
 function onDragPens(e: MessageEvent) {
   dragging = true;
 
@@ -2082,17 +2025,13 @@ function onImageFetched(e: MessageEvent) {
 }
 
 function onGifFetched(e: MessageEvent) {
-  // 缓存命中时 gifMap 可能为空
-  if (e.data.gifMap) {
-    Object.assign(gifs, e.data.gifMap);
-  }
-
+  Object.assign(gifs, e.data.gifMap);
   for (const pen of e.data.gifPens) {
     gifPlayers[pen.id] = {
       index: 0,
       lastTime: 0,
       image: pen.image,
-      play: pen.play === PlayState.Playing,
+      play: pen.play,
     };
   }
 
@@ -2158,7 +2097,7 @@ function redrawTextAfterFontsReady() {
   for (const pen of penMap.values()) {
     pen.textLines = undefined;
     pen.textBox = undefined;
-    hasText(pen.text) && calcTextRect(pen);
+    pen.text && calcTextRect(pen);
     trackInkPad(pen);
   }
   fullRepaintView();
@@ -2236,109 +2175,6 @@ function applyTransform() {
   // 其他默认选项设置...
 }
 
-function trackOrbit(pen: Pen) {
-  if (!orbitLines.has(pen.id) && pen.animations?.some((item) => item?.orbit)) {
-    orbitLines.set(pen.id, undefined);
-  }
-}
-
-/** 图元当前应显示的轨道线。未指定当前动画时，取第一个环绕动画 */
-function getOrbitLine(id: string): OrbitLine | undefined {
-  const pen = penMap.get(id);
-  if (!pen || !isEffectiveVisible(pen, penMap) || !isEffectiveShowChild(pen, penMap)) {
-    return undefined;
-  }
-  const animation =
-    pen.currentAnimation != undefined
-      ? pen.animations?.[pen.currentAnimation]
-      : pen.animations?.find((item) => item?.orbit);
-  const orbit = animation?.orbit;
-  const target = orbit?.showLine && orbit.target !== id && penMap.get(orbit.target);
-  if (!target) {
-    return undefined;
-  }
-  return [
-    target.x + target.width / 2,
-    target.y + target.height / 2,
-    orbit.semiMajor || 180,
-    orbit.semiMinor || 80,
-    ((orbit.ellipseRotate || 0) * Math.PI) / 180,
-    orbit.lineWidth || 1,
-    orbit.lineColor || '#42b98355',
-  ];
-}
-
-/** 轨道线在所有图元下方，每次重绘都先画，由裁剪区限制范围 */
-function renderOrbitLines(ctx: OffscreenCanvasRenderingContext2D) {
-  for (const id of orbitLines.keys()) {
-    const line = getOrbitLine(id);
-    if (!line) {
-      continue;
-    }
-    const [x, y, rx, ry, rotation, lineWidth, color] = line;
-    ctx.save();
-    ctx.beginPath();
-    ctx.ellipse(x, y, rx, ry, rotation, 0, Math.PI * 2);
-    ctx.setLineDash([]);
-    ctx.strokeStyle = color;
-    ctx.lineWidth = lineWidth;
-    ctx.stroke();
-    ctx.restore();
-  }
-}
-
-/**
- * 轨道线变化后（目标移动、修改半轴等）重绘新旧两块区域。
- * calc 的重绘区只包含图元自身，不包含轨道线，所以由 render 在每次应用更新后对比并补画。
- */
-function refreshOrbitLines() {
-  if (!orbitLines.size || !ctx) {
-    return;
-  }
-  const rects: any[] = [];
-  for (const [id, old] of orbitLines) {
-    const line = getOrbitLine(id);
-    if (!penMap.get(id)?.animations?.some((item) => item?.orbit)) {
-      orbitLines.delete(id);
-    } else {
-      orbitLines.set(id, line);
-    }
-    if (old === line || (old && line && old.every((value, i) => value === line[i]))) {
-      continue;
-    }
-    for (const item of [old, line]) {
-      if (!item) {
-        continue;
-      }
-      const [x, y, rx, ry, rotation, lineWidth] = item;
-      // 旋转后椭圆的外接矩形
-      const w = Math.hypot(rx * Math.cos(rotation), ry * Math.sin(rotation)) + lineWidth;
-      const h = Math.hypot(rx * Math.sin(rotation), ry * Math.cos(rotation)) + lineWidth;
-      rects.push(alignedClipRect({ x: x - w, y: y - h, width: w * 2, height: h * 2 }));
-    }
-  }
-  const visibleRects = visibleClipRects(rects);
-  if (!visibleRects.length) {
-    return;
-  }
-  // 细线按屏幕 1 像素绘制并偏移半个像素，多留一点余量，避免漏掉紧贴区域边缘的图元
-  const pad = 1 + 1 / (data.scale || 1);
-  const list: Pen[] = [];
-  for (const pen of penMap.values()) {
-    inkBox(pen);
-    if (
-      visibleRects.some(
-        (r) =>
-          ink2 + pad >= r.x && ink0 - pad <= r.x + r.width && ink3 + pad >= r.y && ink1 - pad <= r.y + r.height,
-      )
-    ) {
-      list.push(pen);
-    }
-  }
-  list.sort((a, b) => a.index - b.index);
-  drawMergedAnim(list, visibleRects, 'orbit');
-}
-
 function resetRender() {
   boundary = { x: 0, y: 0, ex: 0, ey: 0, width: 0, height: 0 };
 
@@ -2353,13 +2189,8 @@ function resetRender() {
   phaseY = Math.round(dpr * (data.y || 0)) - dpr * (data.y || 0);
   applyTransform();
 
-  // 已清屏，接下来的重绘会按最新参数画轨道线
-  for (const id of orbitLines.keys()) {
-    orbitLines.set(id, getOrbitLine(id));
-  }
-
   // M7a：清屏 ⇒「画布上现在什么都没有」，作废搬运的前提。
-  // 只有真正全量重绘当前视口的 `fullRepaintView` 才有资格写回 paintedX/Y。
+  // 只有真正把当前视口画完的那一方（`onUpdateView`）才有资格写回 paintedX/Y。
   //
   // 这么写是**故意保守**的：`onResize` / `onOption` / `onSetData` 也走 resetRender，
   // 它们有的会接着整屏重画、有的不会（`onSetData` 就不画），逐个去判断「画完没有」
@@ -2521,8 +2352,7 @@ function alignedClipRect(b: any) {
 let mergedClip = false;
 
 function renderPens(ctx: OffscreenCanvasRenderingContext2D, pens: Pen[] = patchPens, clear?: boolean, bitmaps?: any) {
-  // 裁剪区内没有图元时，已清空的轨道线仍要重画
-  if (!clear && !pens?.length && !(orbitLines.size && (mergedClip || renderTag === '5b'))) {
+  if (!clear && !pens?.length) {
     return;
   }
 
@@ -2567,12 +2397,6 @@ function renderPens(ctx: OffscreenCanvasRenderingContext2D, pens: Pen[] = patchP
     ctx.clip();
   }
 
-  // 导出图片（pens 不是 patchPens）不画轨道线，与 1.0 一致
-  if (orbitLines.size && pens === patchPens) {
-    renderOrbitLines(ctx);
-  }
-
-  const scrollbarPens = new Set<Pen>();
   for (const pen of pens) {
     if (!isEffectiveVisible(pen, penMap)) {
       continue;
@@ -2610,26 +2434,9 @@ function renderPens(ctx: OffscreenCanvasRenderingContext2D, pens: Pen[] = patchP
 
     ctx.save();
 
-    // 滚动容器 / each 容器：子孙只在容器视口内显示（编辑态同样裁剪，所见即所得）
-    const clipRects = pen.parentId ? getAncestorClipRects(pen, penMap) : undefined;
-    // 记下本次画到的滚动容器（自身或祖先），全部图元画完后在上面画滚动条
-    isClipContainer(pen) && scrollbarPens.add(pen);
-    if (clipRects) {
-      for (let p = penMap.get(pen.parentId); p; p = p.parentId ? penMap.get(p.parentId) : undefined) {
-        isClipContainer(p) && scrollbarPens.add(p);
-      }
-      for (const r of clipRects) {
-        ctx.beginPath();
-        ctx.rect(r.x, r.y, r.width, r.height);
-        ctx.clip();
-      }
-    }
-
     pen.fillStyles = undefined;
     // 图片和 GIF 保持默认透明，只使用图元显式配置的背景及状态背景。
     const isImagePen = pen.type === 'image' || pen.type === 'gif';
-    // text 图元只靠文字显示，没有文字时保持透明，不画未知图元的占位背景
-    const isTextPen = pen.type === 'text';
     const lineGradient = pen.lineGradient || (!pen.color ? data.lineGradient : undefined);
 
     // 基础样式使用下面方式性能提高1倍
@@ -2753,8 +2560,7 @@ function renderPens(ctx: OffscreenCanvasRenderingContext2D, pens: Pen[] = patchP
               const shouldRedrawLine =
                 animation.type === LineAnimationType.Default ||
                 animation.type === LineAnimationType.Beads ||
-                animation.type === LineAnimationType.Dot ||
-                animation.type === LineAnimationType.Breath;
+                animation.type === LineAnimationType.Dot;
 
               if (shouldRedrawLine) {
                 penDraws[pen.type](ctx, pen, options, data);
@@ -2763,9 +2569,7 @@ function renderPens(ctx: OffscreenCanvasRenderingContext2D, pens: Pen[] = patchP
             }
           }
         } else {
-          // 第三个参数提供逐帧重绘能力（requestFrame），图表数据过渡动画等使用；
-          // hover / calc 线程不传，图元应视为无动画直接画终态
-          penDraws[pen.type](ctx, pen, dcEnv);
+          penDraws[pen.type](ctx, pen);
         }
       }
     } else {
@@ -2776,7 +2580,7 @@ function renderPens(ctx: OffscreenCanvasRenderingContext2D, pens: Pen[] = patchP
           ctx.rect(pen.x, pen.y, pen.width, pen.height);
           ctx.fill();
         }
-      } else if (!isImagePen && !isTextPen && !hasText(pen.text) && !pen.icon && (!pen.image || (!images[pen.image] && !gifs[pen.image]))) {
+      } else if (!isImagePen && !pen.text && !pen.icon && (!pen.image || (!images[pen.image] && !gifs[pen.image]))) {
         // 图片加载前或加载失败时保持透明，其他未注册图元仍使用默认占位背景。
         ctx.fillStyle = data.unknowBackground || '#d9d9d960';
         ctx.beginPath();
@@ -2784,8 +2588,7 @@ function renderPens(ctx: OffscreenCanvasRenderingContext2D, pens: Pen[] = patchP
         ctx.fill();
       }
 
-      // 仅在显式配置悬停颜色时绘制边界框，避免仅设置 textHoverColor 时用默认色描出白框
-      if (pen.id === hoverId && pen.hoverColor) {
+      if (pen.id === hoverId) {
         // 绘画边界盒子
         ctx.strokeRect(pen.x, pen.y, pen.width, pen.height);
       }
@@ -2848,15 +2651,13 @@ function renderPens(ctx: OffscreenCanvasRenderingContext2D, pens: Pen[] = patchP
       renderIcon(ctx, pen);
     }
 
-    if (pen.textVisible != false && hasText(pen.text) && pen.id !== inputtingPen) {
+    if (pen.textVisible != false && pen.text && pen.id !== inputtingPen) {
       renderText(ctx, pen);
     }
     translateRect(pen, 0.5, 0.5);
 
     ctx.restore();
   }
-
-  scrollbarPens.forEach((pen) => renderScrollbar(ctx, pen, penMap));
 
   ctx.restore();
 
@@ -3016,169 +2817,6 @@ function animate() {
   // 下一次 onGifFetched 还会再叠一条。已被取消（null）就不再续排。
   if (animateTimer) {
     animateTimer = requestAnimationFrame(animate);
-  }
-}
-
-/** 动画登记：penId → 到期时间（performance.now） */
-const dcFrames = new Map<string, number>();
-let dcTimer = 0;
-/** 几何 / 视口变化计数（每条消息 +1），用于失效重叠图元缓存 */
-let dcEpoch = 0;
-/** 动画图元 → 与之重叠的视口内图元（同一 dcEpoch 内复用，避免每帧全量扫描） */
-const dcOverlaps = new Map<string, { epoch: number; pens: Pen[] }>();
-let dcLastSweep = 0;
-
-const dcEnv: DynamicDrawEnv = {
-  thread: 'render',
-  scale: () => data?.scale || 1,
-  report: (error) => {
-    self.postMessage({ action: WorkerMessage.DynamicComponentError, error });
-  },
-  requestFrame: (penId: string, delay: number) => {
-    const due = performance.now() + delay;
-    const prev = dcFrames.get(penId);
-    if (prev === undefined || due < prev) {
-      dcFrames.set(penId, due);
-    }
-    if (!dcTimer && !destoryed) {
-      dcTimer = requestAnimationFrame(dcTick);
-    }
-  },
-};
-
-function dcStopAnimation() {
-  dcTimer && cancelAnimationFrame(dcTimer);
-  dcTimer = 0;
-  dcFrames.clear();
-  dcOverlaps.clear();
-}
-
-function onDynamicComponent(e: MessageEvent) {
-  const changed = applyDynamicWorkerMessage(e.data, penDraws, dcEnv);
-  if (!changed.size) {
-    return;
-  }
-  for (const id of [...dcFrames.keys()]) {
-    const pen = penMap.get(id);
-    (!pen || changed.has(pen.type)) && dcFrames.delete(id);
-  }
-  if (!ctx || contextPending || !inViewPenIds?.length) {
-    return;
-  }
-  // 视口内有该类型的图元才重画
-  if (inViewPenIds.some((id: string) => changed.has(penMap.get(id)?.type))) {
-    pendingPatch && flushPatches();
-    fullRepaintView();
-  }
-}
-
-function onDynamicComponentTest(e: MessageEvent) {
-  const { reqId, name, pens } = e.data;
-  let errors: any[];
-  try {
-    const list = pens?.length
-      ? pens
-      : [...penMap.values()].filter((pen) => pen.type === name).slice(0, 3);
-    errors = testDynamicDraw(name, list.length ? list : [{ type: name, width: 100, height: 100 }], 'render');
-  } catch (err) {
-    errors = [{ phase: 'test', message: err?.message || String(err) }];
-  }
-  self.postMessage({ action: WorkerMessage.DynamicComponentTest, reqId, errors });
-}
-
-function dcTick(now: number) {
-  dcTimer = 0;
-  if (destoryed || !ctx || contextPending) {
-    dcFrames.clear();
-    return;
-  }
-  const view = viewportWorld();
-  const due: Pen[] = [];
-  for (const [id, at] of dcFrames) {
-    const pen = penMap.get(id);
-    if (!pen || pen.visible === false) {
-      dcFrames.delete(id);
-      continue;
-    }
-    if (view) {
-      inkBox(pen);
-      if (ink2 < view.x0 || ink0 > view.x1 || ink3 < view.y0 || ink1 > view.y1) {
-        // 视口外：出队，进入视口被绘制时会重新登记
-        dcFrames.delete(id);
-        continue;
-      }
-    }
-    // 留 2ms 余量，避免与 rAF 节拍错位导致隔帧
-    if (at - 2 <= now) {
-      dcFrames.delete(id);
-      due.push(pen);
-    }
-  }
-
-  if (due.length) {
-    pendingPatch && flushPatches();
-    const rects: any[] = [];
-    const union = new Map<string, Pen>();
-    const misses: Pen[] = [];
-    for (const pen of due) {
-      // 按墨迹包围盒裁剪（含旋转、描边、阴影外溢）
-      inkBox(pen);
-      rects.push(alignedClipRect({ x: ink0, y: ink1, width: ink2 - ink0, height: ink3 - ink1 }));
-      const cached = dcOverlaps.get(pen.id);
-      if (cached && cached.epoch === dcEpoch) {
-        for (const p of cached.pens) {
-          union.set(p.id, p);
-        }
-      } else {
-        misses.push(pen);
-      }
-    }
-    if (misses.length) {
-      // 一趟扫描算出所有未命中缓存的动画图元的重叠图元
-      const boxes = misses.map((pen) => {
-        inkBox(pen);
-        return { pen, x0: ink0, y0: ink1, x1: ink2, y1: ink3, pens: [] as Pen[] };
-      });
-      for (const id of inViewPenIds) {
-        const p = penMap.get(id);
-        if (!p) {
-          continue;
-        }
-        inkBox(p);
-        for (const b of boxes) {
-          if (!(ink2 < b.x0 || ink0 > b.x1 || ink3 < b.y0 || ink1 > b.y1)) {
-            b.pens.push(p);
-          }
-        }
-      }
-      for (const b of boxes) {
-        b.pens.includes(b.pen) || b.pens.push(b.pen);
-        dcOverlaps.set(b.pen.id, { epoch: dcEpoch, pens: b.pens });
-        for (const p of b.pens) {
-          union.set(p.id, p);
-        }
-      }
-    }
-    const _t = probe.now();
-    drawMergedAnim(
-      [...union.values()].sort((a, b) => a.index - b.index),
-      rects,
-      'dc',
-    );
-    probe.time('dc:loop', _t);
-  }
-
-  // 定期清理已删除图元的组件状态与缓存
-  if (now - dcLastSweep > 5000) {
-    dcLastSweep = now;
-    sweepDynamicStates((id) => penMap.has(id), dcEnv);
-    for (const id of dcOverlaps.keys()) {
-      penMap.has(id) || dcOverlaps.delete(id);
-    }
-  }
-
-  if (dcFrames.size && !dcTimer) {
-    dcTimer = requestAnimationFrame(dcTick);
   }
 }
 
@@ -3440,7 +3078,6 @@ async function onToPng(e: MessageEvent) {
 function onRenderAnimation(e: MessageEvent) {
   try {
     renderAnimationMessage(e);
-    refreshOrbitLines();
   } finally {
     // 动画背压：画完（或出错）都要回执，否则 calc 要等 1s 超时才发下一批
     e.data.animSeq != undefined && self.postMessage({ action: WorkerMessage.AnimRendered, seq: e.data.animSeq });
@@ -3689,7 +3326,6 @@ function applyAnimationItem(data: any): Pen[] | undefined {
     const pen = penMap.get(id);
     if (!pen) return;
     if (changedProperties && changedProperties[id]) {
-      const textLayoutChanged = Object.keys(changedProperties[id]).some((key) => AnimationTextLayoutKeys.has(key));
       // 与 calc 那处同一个坑（第六十四轮）：`x ?? y` 在坐标恰好为 0 时为假 ⇒ 文字框那一帧不跟着走
       if (changedProperties[id].x != undefined || changedProperties[id].y != undefined) {
         if (pen.textBox) {
@@ -3715,11 +3351,14 @@ function applyAnimationItem(data: any): Pen[] | undefined {
           }
         }
       }
-      Object.assign(pen, changedProperties[id]);
-      if (textLayoutChanged) {
+      if (changedProperties[id].text) {
         pen.textLines = null;
-        hasText(pen.text) && calcTextRect(pen);
+        if (!pen.textRectX || !pen.textRectY) {
+          calcTextRect(pen);
+        }
       }
+
+      Object.assign(pen, changedProperties[id]);
       // 动画能改 lineWidth / rotate / shadow* / 文字 ⇒ 墨迹余量跟着变。
       // 每帧每个动画图元一次 inkBox（400 个 ≈ 20µs/帧），是 M7a 快路径正确性的租金。
       trackInkPad(pen);
@@ -3730,47 +3369,19 @@ function applyAnimationItem(data: any): Pen[] | undefined {
 }
 
 function onUpdateAnimateState(e: MessageEvent) {
-  const { penIds, state, currentAnimationMap } = e.data;
-  const gifPens = new Map<string, Pen>();
-  const gifRects = [];
-
+  const { penIds, state } = e.data;
   penIds.forEach((id: string) => {
     const pen = penMap.get(id);
     if (!pen) return;
     pen.play = state;
-    if (currentAnimationMap?.[id] != undefined) {
-      pen.currentAnimation = currentAnimationMap[id];
-    }
-
-    const player = gifPlayers[id];
-    if (!player) return;
-    player.play = state === PlayState.Playing;
-
-    // 停止动画时回到第一帧
-    if (state === PlayState.None) {
-      player.index = 0;
-      const item = penBoundarys[id];
-      if (item?.boundary) {
-        item.penIds.forEach((penId: string) => {
-          const itemPen = penMap.get(penId);
-          itemPen && gifPens.set(penId, itemPen);
-        });
-        gifRects.push(alignedClipRect(item.boundary));
-      }
-    }
   });
-
-  // 停止时重绘 GIF 回首帧
-  if (gifRects.length) {
-    drawMergedAnim([...gifPens.values()].sort((a, b) => a.index - b.index), gifRects, 'gif');
-  }
-  // 当前动画变化后，显示的轨道线可能不同
-  refreshOrbitLines();
+  // 动画停止后的重绘由 calc 的 onStopAnimate 发 RenderAnimation 完成（带区域，先清后画）。
+  // 这里不能直接 renderPens(ctx)：patchPens / boundary 是上一次绘制留下的，boundary 常为空或是别处的区域 ⇒
+  // 不清屏叠画，半透明连线变深且整条颜色不一致。
 }
 
 function onDestory(e: MessageEvent) {
   fontRedraw.dispose();
-  dcStopAnimation();
   ctx = null;
   penDraws = null;
   data = null;

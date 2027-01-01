@@ -31,7 +31,7 @@ export const shapes: any[] = [
           type: 'image',
           width: 100,
           height: 100,
-          image: '/logo.png',
+          image: '/brand-logo.svg',
         },
       },
       {

@@ -1,0 +1,25 @@
+{
+  "name": "diagram-flow-e2e",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "diagram-flow 端到端回归：真实 MQTT、交付链路、断线重连、发布热更新、SQLite/PostgreSQL/多站点/审计、单点位静默与 50×200 压测（自包含 Broker/后端/静态服务/无头 Chrome）",
+  "scripts": {
+    "test": "node run-all.mjs",
+    "test:all": "node run-all.mjs all",
+    "test:mqtt": "node e2e.mjs",
+    "test:delivery": "node delivery-e2e.mjs",
+    "test:link": "node link-e2e.mjs",
+    "test:hot": "node hot-update-e2e.mjs",
+    "stress": "node stress.mjs",
+    "test:store": "node store-e2e.mjs",
+    "test:silent": "node silent-e2e.mjs",
+    "test:pg": "node pg-e2e.mjs",
+    "stress:pg": "node pg-stress.mjs"
+  },
+  "dependencies": {
+    "aedes": "^0.51.3",
+    "mqtt": "^5.18.1",
+    "ws": "^8.23.4"
+  }
+}

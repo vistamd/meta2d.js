@@ -30,8 +30,7 @@ export interface VectorRenderTarget {
   open(data?: any): void;
   addVectors(vectors: Record<string, VectorGeom>, broadcast?: boolean): void;
   addPens(pens: any[], mode?: number, parentId?: string): Promise<any>;
-  fitView?(fitContent?: boolean | number, padding?: number | string | number[]): void;
-  setPageConfig?(data: { background?: string }, broadcast?: boolean): void;
+  fitView?(fitContent?: boolean | number, padding?: number): void;
   renderCanvas?: { clientWidth: number; clientHeight: number };
   clientWidth?: number;
   clientHeight?: number;
@@ -78,9 +77,9 @@ export class VectorRenderer {
         ...(v || {}),
       });
     } else {
+      // 先注册共享几何，再添加引用它们的图元
       m.addVectors(data.vectors);
       await m.addPens(data.pens, opts.history !== false ? MODE_EDIT : undefined);
-      opts.background !== undefined && m.setPageConfig?.({ background: opts.background || undefined });
       opts.fit && m.fitView?.(true, opts.padding ?? 20);
     }
     return data;

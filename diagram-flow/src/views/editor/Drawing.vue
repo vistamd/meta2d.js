@@ -510,8 +510,9 @@ const changeMode = () => {
 };
 
 const handlePreview = async () => {
+  const drawingId = route.query.drawingId as string;
   const name = route.query.name as string;
-  if (!name) {
+  if (!drawingId && !name) {
     MessagePlugin.warning(t('请先保存文件'));
     return;
   }
@@ -533,7 +534,9 @@ const handlePreview = async () => {
     windowSize.width = width * scale;
     windowSize.height = height * scale;
 
-    const previewUrl = `/view?name=${encodeURIComponent(name)}`;
+    const previewUrl = drawingId
+      ? `/view?drawingId=${encodeURIComponent(drawingId)}&release=1`
+      : `/view?name=${encodeURIComponent(name)}`;
 
     const features = [
       `width=${windowSize.width}`,

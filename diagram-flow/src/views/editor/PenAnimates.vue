@@ -286,8 +286,8 @@ const animateList = [
     label: '文字变化',
     value: '文字变化',
     data: [
-      { properties: { text: '乐吾乐' }, transitional: { text: false }, duration: 200 },
-      { properties: { text: 'le5le' }, transitional: { text: false }, duration: 200 },
+      { properties: { text: '组态' }, transitional: { text: false }, duration: 200 },
+      { properties: { text: 'HMI' }, transitional: { text: false }, duration: 200 },
     ],
   },
 ];

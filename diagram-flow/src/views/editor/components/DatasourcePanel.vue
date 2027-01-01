@@ -1,0 +1,356 @@
+<template>
+  <div class="ds-panel">
+    <t-alert theme="info" class="mb-12" v-if="!store.datasources.length">
+      {{ $t('暂无数据源。新增后可在图元「数据」Tab 中把数据点绑定到图元属性。') }}
+    </t-alert>
+
+    <t-alert theme="warning" class="mb-12 pending-tip" v-if="store.pendingReload.length">
+      {{ $t('数据源配置已修改，需重新打开图纸后生效。') }}
+      {{ $t('请先保存，再点击画布工具栏「运行（预览）」或重新加载已发布版本。') }}
+    </t-alert>
+
+    <div class="flex between mb-8">
+      <label class="title">{{ $t('数据源') }} ({{ store.datasources.length }})</label>
+      <t-button size="small" theme="primary" variant="outline" @click="addDatasource">
+        <template #icon><add-icon /></template>{{ $t('新增') }}
+      </t-button>
+    </div>
+
+    <t-collapse v-model="expanded" :borderless="true" expand-icon-placement="right">
+      <t-collapse-panel v-for="(ds, i) in store.datasources" :key="ds.id" :value="String(i)">
+        <template #header>
+          <span class="ds-head">
+            <t-tag :color="typeColor(ds.type)" size="small">{{ ds.type }}</t-tag>
+            <b>{{ ds.name }}</b>
+            <span class="ds-id">{{ ds.id }}</span>
+            <span class="ds-pt-count">{{ (ds.dataPoints || []).length }} {{ $t('点') }}</span>
+            <t-tag v-if="store.pendingReload.includes(ds.id)" theme="warning" variant="light" size="small">
+              {{ $t('待生效') }}
+            </t-tag>
+          </span>
+        </template>
+        <template #extra>
+          <t-button size="small" theme="danger" variant="text" @click.stop="delDatasource(ds.id)">
+            {{ $t('删除') }}
+          </t-button>
+        </template>
+
+        <!-- 基本信息 -->
+        <div class="form-item mt-8">
+          <label class="form-title">{{ $t('名称') }}</label>
+          <t-input v-model="ds.name" @change="commit(ds)" />
+        </div>
+        <div class="form-row-2 mt-12">
+          <div class="form-item">
+            <label class="form-title">ID</label>
+            <t-input v-model="ds.id" @change="commit(ds)" />
+          </div>
+          <div class="form-item">
+            <label class="form-title">{{ $t('类型') }}</label>
+            <t-select v-model="ds.type" @change="onTypeChange(ds)">
+              <t-option v-for="t in DS_TYPES" :key="t" :value="t" :label="t" />
+            </t-select>
+          </div>
+        </div>
+
+        <!-- 连接配置（按类型动态字段） -->
+        <div class="sub-title mt-12">{{ $t('连接配置 connectConfig') }}</div>
+        <template v-if="ds.type === 'MQTT'">
+          <div class="form-item mt-8">
+            <label class="form-title">url</label>
+            <t-input v-model="cc(ds).url" placeholder="wss://host:8084/mqtt" @change="commit(ds)" />
+          </div>
+          <div class="form-item mt-8">
+            <label class="form-title">topics {{ $t('(多个用逗号分隔)') }}</label>
+            <t-input v-model="cc(ds).topics" placeholder="heating/data/station/#" @change="commit(ds)" />
+          </div>
+          <div class="form-row-2 mt-8">
+            <div class="form-item">
+              <label class="form-title">clientId</label>
+              <t-input v-model="opt(ds).clientId" @change="commit(ds)" />
+            </div>
+            <div class="form-item">
+              <label class="form-title">reconnectPeriod</label>
+              <t-input-number v-model="opt(ds).reconnectPeriod" theme="normal" :min="0" @change="commit(ds)" />
+            </div>
+          </div>
+          <div class="form-row-2 mt-8">
+            <div class="form-item">
+              <label class="form-title">username</label>
+              <t-input v-model="opt(ds).username" @change="commit(ds)" />
+            </div>
+            <div class="form-item">
+              <label class="form-title">password</label>
+              <t-input v-model="opt(ds).password" type="password" @change="commit(ds)" />
+            </div>
+          </div>
+          <div class="cred-tip mt-8">
+            {{ $t('账号与密码不随图纸保存或导出，仅存入服务端独立凭据库；运行页自动注入内存。') }}
+          </div>
+        </template>
+        <template v-else-if="ds.type === 'WebSocket'">
+          <div class="form-item mt-8">
+            <label class="form-title">url</label>
+            <t-input v-model="cc(ds).url" placeholder="wss://host/ws" @change="commit(ds)" />
+          </div>
+          <div class="form-item mt-8">
+            <label class="form-title">protocols</label>
+            <t-input v-model="cc(ds).protocols" @change="commit(ds)" />
+          </div>
+        </template>
+        <template v-else-if="ds.type === 'HTTP' || ds.type === 'SSE'">
+          <div class="form-item mt-8">
+            <label class="form-title">url</label>
+            <t-input v-model="cc(ds).url" @change="commit(ds)" />
+          </div>
+          <div class="form-row-2 mt-8" v-if="ds.type === 'HTTP'">
+            <div class="form-item">
+              <label class="form-title">method</label>
+              <t-select v-model="cc(ds).method" @change="commit(ds)">
+                <t-option value="GET" label="GET" />
+                <t-option value="POST" label="POST" />
+              </t-select>
+            </div>
+            <div class="form-item">
+              <label class="form-title">interval (ms)</label>
+              <t-input-number v-model="cc(ds).interval" theme="normal" :min="0" @change="commit(ds)" />
+            </div>
+          </div>
+        </template>
+        <template v-else>
+          <div class="form-item mt-8">
+            <label class="form-title">url</label>
+            <t-input v-model="cc(ds).url" @change="commit(ds)" />
+          </div>
+        </template>
+
+        <div class="form-row-2 mt-12">
+          <div class="form-item">
+            <label class="form-title">{{ $t('启用') }}</label>
+            <t-switch v-model="ds.enable" @change="commit(ds)" />
+          </div>
+          <div class="form-item">
+            <label class="form-title">{{ $t('数据超时 (ms)') }}</label>
+            <t-input-number
+              v-model="wd(ds).timeoutMs"
+              theme="normal"
+              :min="500"
+              :max="3600000"
+              :step="500"
+              @change="commit(ds)"
+            />
+          </div>
+        </div>
+        <div class="cred-tip mt-8">
+          {{ $t('运行态超过该时长未收到任何点位更新，即判定链路离线，并在画面上置灰绑定图元。') }}
+        </div>
+
+        <!-- 数据点表 -->
+        <div class="sub-title mt-16">
+          {{ $t('数据点 dataPoints') }} ({{ (ds.dataPoints || []).length }})
+          <t-button size="small" theme="primary" variant="text" class="ml-8" @click="addPoint(ds)">
+            <template #icon><add-icon /></template>{{ $t('加点') }}
+          </t-button>
+        </div>
+        <div class="pt-list mt-8">
+          <div v-for="(row, ri) in ds.dataPoints || []" :key="ri" class="pt-card">
+            <div class="pt-line">
+              <t-input v-model="row.key" size="small" placeholder="key" @change="commit(ds, false)" />
+              <t-select v-model="row.type" size="small" @change="commit(ds, false)">
+                <t-option v-for="t in POINT_TYPES" :key="t" :value="t" :label="t" />
+              </t-select>
+              <t-button size="small" theme="danger" variant="text" @click="delPoint(ds, row.key)">
+                {{ $t('删') }}
+              </t-button>
+            </div>
+            <t-input v-model="row.name" size="small" placeholder="名称" @change="commit(ds, false)" />
+          </div>
+        </div>
+
+        <div class="tip mt-12">
+          {{ $t('后端消息用数据点 key 匹配：') }} <code>{"TE101": 85.3}</code>。
+          {{ $t('非标报文可在本数据源所在图纸 JSON 的 messageNormalizer 中转换。') }}
+          {{ $t('事件型点位（仅变化时上报）可在图纸 JSON 中为该点位设置 staleTimeoutMs，避免运行态被判定为点位静默。') }}
+        </div>
+      </t-collapse-panel>
+    </t-collapse>
+  </div>
+</template>
+
+<script lang="ts" setup>
+import { onMounted, ref, h, resolveComponent } from 'vue';
+import { AddIcon } from 'tdesign-icons-vue-next';
+import type { Datasource, DataPoint } from '@meta2d/core';
+import {
+  useDatasources,
+  loadDatasources,
+  markReloaded,
+  saveDatasource,
+  removeDatasource,
+  addPoint as storeAddPoint,
+  removePoint as storeRemovePoint,
+  makeDefaultDatasource,
+} from '../services/datasources';
+import { emitter } from '../services/emitter';
+
+const store = useDatasources();
+const expanded = ref<string[]>([]);
+
+const DS_TYPES = ['MQTT', 'WebSocket', 'HTTP', 'SSE', 'SQL', 'IOT'];
+const POINT_TYPES = ['float', 'integer', 'bool', 'string', 'object', 'array'];
+
+function typeColor(t: string) {
+  const map: Record<string, string> = {
+    MQTT: 'blue',
+    WebSocket: 'green',
+    HTTP: 'orange',
+    SSE: 'purple',
+    SQL: 'cyan',
+    IOT: 'brown',
+  };
+  return map[t] || 'gray';
+}
+
+/** 连接配置对象（确保存在） */
+function cc(ds: Datasource): any {
+  if (!ds.connectConfig || typeof ds.connectConfig !== 'object') ds.connectConfig = {};
+  return ds.connectConfig;
+}
+function opt(ds: Datasource): any {
+  const c = cc(ds);
+  if (!c.options) c.options = {};
+  return c.options;
+}
+/** 看门狗配置（超时置灰阈值） */
+function wd(ds: Datasource): { timeoutMs: number } {
+  const anyDs = ds as any;
+  if (!anyDs.watchdog || typeof anyDs.watchdog !== 'object') anyDs.watchdog = { timeoutMs: 10000 };
+  return anyDs.watchdog;
+}
+
+function commit(ds: Datasource, needReload = true) {
+  saveDatasource(ds, needReload);
+}
+
+function onTypeChange(ds: Datasource) {
+  // 切换类型时重置为对应默认连接配置
+  if (ds.type === 'MQTT') {
+    ds.connectConfig = {
+      url: 'wss://emqx-host:8084/mqtt',
+      topics: 'heating/data/station/#',
+      options: { clientId: 'meta2d-hmi', username: '', password: '', reconnectPeriod: 1000 },
+    };
+  } else if (ds.type === 'WebSocket') {
+    ds.connectConfig = { url: 'wss://host/ws' };
+  } else if (ds.type === 'HTTP') {
+    ds.connectConfig = { url: 'http://host/api', method: 'GET', interval: 1000 };
+  } else if (ds.type === 'SSE') {
+    ds.connectConfig = { url: 'http://host/stream', withCredentials: false };
+  } else {
+    ds.connectConfig = { url: '', db: '', sql: '', interval: 2000 };
+  }
+  commit(ds);
+}
+
+function addDatasource() {
+  const ds = makeDefaultDatasource();
+  // 保证 id 唯一
+  let id = ds.id;
+  let n = 1;
+  while (store.datasources.some((d) => d.id === id)) id = `plc${++n}`;
+  ds.id = id;
+  saveDatasource(ds);
+  expanded.value = [String(store.datasources.length - 1)];
+}
+
+function delDatasource(id: string) {
+  removeDatasource(id);
+}
+
+function addPoint(ds: Datasource) {
+  const p: DataPoint = { key: `tag${(ds.dataPoints || []).length + 1}`, name: '', type: 'float' };
+  if (!storeAddPoint(ds.id, p)) {
+    // key 冲突时递增
+    p.key = `tag${Date.now().toString().slice(-6)}`;
+    storeAddPoint(ds.id, p);
+  }
+}
+
+function delPoint(ds: Datasource, key: string) {
+  storeRemovePoint(ds.id, key);
+}
+
+onMounted(() => {
+  loadDatasources();
+  if (store.datasources.length) expanded.value = ['0'];
+});
+
+// 图纸 open 后重新加载数据源，并按最新配置重建了连接 → 清除待生效标记
+emitter.on('open', () => {
+  loadDatasources();
+  markReloaded();
+});
+</script>
+
+<style lang="postcss" scoped>
+.ds-panel {
+  .ds-head {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    b { font-weight: 600; }
+    .ds-id, .ds-pt-count { color: var(--color-desc); font-size: 12px; }
+  }
+  .sub-title {
+    font-weight: 600;
+    font-size: 13px;
+    padding-top: 8px;
+    border-top: 1px solid var(--color-border);
+  }
+  /* 右侧属性栏固定 300px：标签堆叠到控件上方，网格列用 minmax(0,1fr) 可收缩 */
+  .form-item { display: flex; flex-direction: column; align-items: stretch; min-width: 0; }
+  .form-item > label { width: auto; margin: 0 0 4px; line-height: 1.4; white-space: normal; overflow: visible; text-overflow: clip; }
+  .form-item > div { min-width: 0; width: 100%; }
+  :deep(.t-select__wrap), :deep(.t-input__wrap), :deep(.t-select), :deep(.t-input), :deep(.t-input-number) { width: 100%; min-width: 0; }
+  .form-row-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  /* 数据点卡片行：300px 栏内两行排布，key + 类型 + 删除 一行，名称占满下方一行 */
+  .pt-list { display: flex; flex-direction: column; gap: 6px; }
+  .pt-card {
+    border: 1px solid var(--color-border);
+    border-radius: 4px;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .pt-line {
+    display: grid;
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.85fr) 28px;
+    gap: 4px;
+    align-items: center;
+  }
+  .pt-line :deep(.t-select__wrap), .pt-line :deep(.t-input__wrap), .pt-card :deep(.t-input__wrap) { width: 100%; min-width: 0; }
+  .cred-tip {
+    font-size: 11px;
+    color: var(--color-desc);
+    line-height: 1.5;
+    padding: 5px 8px;
+    background: rgba(69, 131, 255, 0.06);
+    border-radius: 4px;
+  }
+  .tip {
+    font-size: 12px;
+    color: var(--color-desc);
+    line-height: 1.7;
+    padding: 8px 10px;
+    background: rgba(69, 131, 255, 0.06);
+    border-left: 2px solid var(--color-primary);
+    border-radius: 0 4px 4px 0;
+    code { color: var(--color-primary); }
+  }
+}
+</style>

@@ -6,5 +6,3 @@ export * from './handle';
 export * from './service';
 export * from './smooth';
 export * from './layer';
-export * from './layout';
-export * from './each';

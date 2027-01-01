@@ -1,4 +1,2 @@
-const a = {
-  乐吾乐: '樂吾樂',
-};
+const a = {};
 export default a;

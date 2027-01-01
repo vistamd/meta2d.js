@@ -16,7 +16,15 @@ export default defineConfig({
       ],
     },
     proxy: {
-      '/api': 'xxxx',
+      '/api': 'http://v.le5le.com',
+      '/png': 'https://assets.le5lecdn.com/',
+      '/svg': 'https://assets.le5lecdn.com/',
+
+      png: 'https://assets.le5lecdn.com/',
+      '/v/material': 'https://assets.le5lecdn.com/',
+      '/2023': 'https://drive.le5lecdn.com/',
+      '/2025': 'https://drive.le5lecdn.com/',
+      '/2024': 'https://drive.le5lecdn.com/',
     },
     port: 3030,
     open: true,

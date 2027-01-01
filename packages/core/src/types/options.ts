@@ -28,14 +28,7 @@ export interface Options {
     color?: string;
     background?: string; // 背景颜色
     textColor?: string; // 文字颜色
-    guidelineColor?: string; // 鼠标移入标尺的实时刻度线、已添加参考线的颜色，默认 #ED4F2F80
-    guidelineHoverColor?: string; // 鼠标移入参考线、未选中直接拖动时的颜色，默认 #ED4F2F
-    guidelineActiveColor?: string; // 参考线选中、选中后拖动时的颜色，默认 #4583ff
-    hoverTextColor?: string; // 实时刻度线的刻度值文字颜色，默认 #FF8870
-    /** 参考线拖动方式：canvas 画布任意位置可抓取拖动；rule 仅在标尺区域可抓取拖动。默认 canvas */
-    guidelineDragMode?: 'canvas' | 'rule';
-    areaEnable?: boolean; // 是否在标尺上高亮选中图元区域
-    areaColor?: string; // 标尺区域高亮颜色，默认 #4583ff33
+    guidelineColor?: string;
   };
   scroll?: boolean;
   scaleOffset?: number;
@@ -160,7 +153,6 @@ export interface Options {
   hoverColor?: string;
   hoverBackground?: string;
   snapLineColor?: string; // 对齐线颜色
-  snapLineDash?: number[]; // 对齐线虚线样式，对应 setLineDash；未配置或空数组时为实线
   anchorColor?: string;
   hoverAnchorColor?: string;
   anchorRadius?: number;

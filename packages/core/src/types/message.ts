@@ -4,7 +4,6 @@ export enum WorkerMessage {
   Option,
   RegisterPen,
   Data,
-  /** 仅同步视口及可见图元集合；允许复用像素或跳过绘制，强制全量重绘请调用 Meta2d.render()。 */
   UpdateView,
   DragOver,
   Patch,
@@ -58,7 +57,6 @@ export enum WorkerMessage {
   Destory,
   FontLoad,
   JoinRoom,
-  LeaveRoom, // 主线程 → utility：退出当前协作房间
   Collaborate,
   PerfProbe, // 主线程 → worker：索要性能探针数据
   PerfReport, // worker → 主线程：回传性能探针数据
@@ -69,15 +67,4 @@ export enum WorkerMessage {
   DataChunkDone, // render / calc → 主线程：一批 DataChunk 处理完（分批打开的背压）
   AnimRendered, // render → 主线程 → calc：一批 RenderAnimation 已画完（动画背压，见 calc/animate.ts 的 animInFlight）
   AddVectors,
-  /** 主线程 → render：清屏并全量重绘当前视口，不经过视口快路径。 */
-  Render,
-  Locale,
-  /** 主线程 → render / hover：注册 / 替换 / 注销动态组件（AI 自研组件）的 canvas 绘制函数（见 dynamic/runtime.ts） */
-  DynamicComponent,
-  /** render / hover → 主线程：动态组件运行时错误 */
-  DynamicComponentError,
-  /** 主线程 ⇄ render：动态组件试渲染（离屏执行 setup / update / draw 收集错误） */
-  DynamicComponentTest,
-  /** 主线程 → utility：同步最新协作序号，断线重连时作为 lastSeq，避免重放已应用的补丁 */
-  CollaborateSeq,
 }

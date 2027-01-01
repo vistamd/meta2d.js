@@ -1,7 +1,4 @@
-import { InputMode, InteractiveType, Pen, TextDecoration, TextVertical, TextWrap, TextAlign } from '@meta2d/core';
-import { convertIconGradient } from './gradient';
-import { convertProps, renameKey } from './props';
-import { ReportField } from './report';
+import { InputMode, Pen, TextDecoration, TextVertical, TextWrap, TextAlign } from '@meta2d/core';
 import { upgradeScript } from './script';
 
 const domShapes = ['gif', 'iframe', 'video', 'echarts', 'highcharts', 'lightningCharts', 'vue'];
@@ -138,14 +135,7 @@ const converTwoWay = (twoWay: number) => {
   }
 };
 
-interface PenRule {
-  target: string;
-  source: string;
-  transform?: (pen: any, report: ReportField) => any;
-  convert?: (newPen: any, pen: any, report: ReportField) => void;
-}
-
-const converRules: PenRule[] = [
+const converRules = [
   {
     target: 'category',
     source: 'type',
@@ -272,15 +262,26 @@ const converRules: PenRule[] = [
       return !pen.hiddenText;
     },
   },
-  { target: 'lineSmooth', source: 'lineSmooth' },
+  {
+    target: 'lineSmooth',
+    source: 'lineSmooth',
+    transform: (pen: any) => {
+      // gradientSmooth 或 lineSmooth 谁有值(不为0)就使用谁
+      if (pen.gradientSmooth) {
+        return pen.gradientSmooth;
+      }
+      return pen.lineSmooth;
+    },
+  },
   {
     target: 'lineSmooth',
     source: 'gradientSmooth',
-    convert: (newPen: any, pen: any) => {
-      // gradientSmooth 有值（不为 0）时优先，否则保留 lineSmooth
+    transform: (pen: any) => {
+      // gradientSmooth 或 lineSmooth 谁有值(不为0)就使用谁
       if (pen.gradientSmooth) {
-        newPen.lineSmooth = pen.gradientSmooth;
+        return pen.gradientSmooth;
       }
+      return pen.lineSmooth;
     },
   },
   { target: 'textShadow', source: 'textHasShadow' },
@@ -361,47 +362,11 @@ const converRules: PenRule[] = [
   },
   { target: 'textAutoSize', source: 'textAutoAdjust' },
   {
-    // 1.0 小于 1 表示图元宽度的比例，且不小于字号；2.0 单位为像素
-    target: 'textWidth',
-    source: 'textWidth',
-    transform: (pen: any) =>
-      pen.textWidth > 0 && pen.textWidth < 1
-        ? Math.max(pen.textWidth * pen.width, pen.fontSize || 12)
-        : pen.textWidth,
-  },
-  {
-    target: 'textHeight',
-    source: 'textHeight',
-    transform: (pen: any) =>
-      pen.textHeight > 0 && pen.textHeight < 1 ? pen.textHeight * pen.height : pen.textHeight,
-  },
-  {
-    target: 'iconAlign',
-    source: 'iconAlign',
-    transform: (pen: any, report) => convertProps({ iconAlign: pen.iconAlign }, report).iconAlign,
-  },
-  {
-    // iconType 为 1、2 时才启用渐变，否则使用 iconColor
-    target: 'iconGradient',
-    source: 'iconType',
-    transform: (pen: any, report) => {
-      if (pen.iconType !== 1 && pen.iconType !== 2) {
-        return undefined;
-      }
-      const gradient = convertIconGradient(pen.iconGradientColors, pen.iconType === 2, pen.iconGradientRadius);
-      if (!gradient) {
-        report('iconGradientColors', '图标渐变缺失或无法解析，已改为纯色');
-      }
-      return gradient;
-    },
-  },
-  {
     target: 'input',
     source: 'input',
     transform: (pen: any) => {
       if (pen.input) {
-        // inputType 保留，2.0 的输入框组件仍使用该字段
-        if (pen.inputType === 'number') {
+        if (pen.type === 'number') {
           return InputMode.Number;
         } else {
           return InputMode.Text;
@@ -411,7 +376,7 @@ const converRules: PenRule[] = [
   },
   {
     target: 'form',
-    source: 'formId',
+    source: 'form',
     convert: (newPen: any, pen: any) => {
       if (pen.formId) {
         const mapping = {
@@ -433,39 +398,22 @@ const converRules: PenRule[] = [
     },
   },
   {
-    // 早期绑定：dataIds 为单个对象或数组，每个变量生成一条绑定
     target: 'properties',
     source: 'form',
-    convert: (newPen: any, pen: any, report) => {
-      if (!Array.isArray(pen.form)) {
-        return;
-      }
-      newPen.properties = pen.form.flatMap((item: any) => {
-        const binds = [item.dataIds ?? []].flat().filter((bind: any) => bind?.dataId);
-        if (binds.length > 1) {
-          report('form', `属性 ${item.key} 绑定了多个变量，1.0 依赖 onBinds 合并，2.0 会依次覆盖`);
-        }
-        const property = { label: item.name, key: renameKey(item.key, report, pen), type: item.type };
-        return binds.length
-          ? binds.map((bind: any) => ({ ...property, bind: { id: bind.dataId, label: bind.name } }))
-          : [property];
-      });
+    transform: (pen: any) => {
+      return (
+        pen.form?.map((item: any) => ({
+          label: item.name,
+          key: item.key,
+          type: item.type,
+          ...(item.dataId && { bind: { label: item.dataId.name, id: item.dataId.dataId } }),
+        })) ?? []
+      );
     },
   },
   {
-    // 与 form 绑定按属性合并，同一属性以 realTimes 为准，没有绑定时用 form 补充
     target: 'properties',
     source: 'realTimes',
-    convert: (newPen: any, pen: any, report) => {
-      const formProps: any[] = newPen.properties ?? [];
-      const realTimes = (pen.realTimes ?? []).map((item: any) => {
-        const key = renameKey(item.key, report, pen);
-        const bind = item.bind?.id ? item.bind : formProps.find((prop) => prop.key === key)?.bind ?? item.bind;
-        return { ...item, key, ...(bind && { bind }) };
-      });
-      const keys = new Set(realTimes.map((item: any) => item.key));
-      newPen.properties = [...realTimes, ...formProps.filter((prop) => !keys.has(prop.key))];
-    },
   },
   {
     target: 'connectedLines',
@@ -526,41 +474,19 @@ const converRules: PenRule[] = [
       return pen.shadowBlur;
     },
   },
-  {
-    // 1.0 的 locked: 10（LockState.Disable）不响应任何鼠标事件；2.0 的 locked 只在编辑模式生效，需补充忽略事件标志
-    target: 'interactive',
-    source: 'locked',
-    convert: (newPen: any, pen: any) => {
-      newPen.locked = pen.locked;
-      if (pen.locked === 10) {
-        newPen.interactive |= InteractiveType.IgnoreEvent;
-      }
-    },
-  },
-  {
-    target: 'interactive',
-    source: 'ignoreEvent',
-    convert: (newPen: any, pen: any) => {
-      if (pen.ignoreEvent === true) {
-        newPen.interactive |= InteractiveType.IgnoreEvent;
-      }
-    },
-  },
 ];
 
-export function applyPenRules(newPen: any, pen: any, report: ReportField) {
+export function applyPenRules(newPen: any, pen: any) {
   for (const rule of converRules) {
     if (rule.source in pen || ['type'].includes(rule.source)) {
       if (rule.transform) {
-        newPen[rule.target] = rule.transform(pen, report);
+        newPen[rule.target] = rule.transform(pen);
       } else if (rule.convert) {
-        rule.convert(newPen, pen, report);
+        rule.convert(newPen, pen);
       } else {
         newPen[rule.target] = pen[rule.source];
       }
       delete pen[rule.source];
     }
   }
-  delete pen.iconGradientColors;
-  delete pen.iconGradientRadius;
 }

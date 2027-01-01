@@ -11,7 +11,6 @@ import {
   onStartAnimate,
   onStopAnimate,
   rebaseAnimate,
-  patchGroupAnimations,
   removeAnimate,
   updateAnimate,
 } from './animate';
@@ -259,8 +258,6 @@ function onResize(e: MessageEvent) {
     action: WorkerMessage.UpdateView,
     penIds,
     imagePenIds: inViewImageIds,
-    // 主线程视口可能已变化，携带计算本次图元列表时的快照。
-    viewport: { x, y, scale },
     resizeId: e.data.resizeId,
     width: e.data.width,
     height: e.data.height,
@@ -406,12 +403,8 @@ function onData(e: MessageEvent) {
     action: WorkerMessage.UpdateView,
     penIds,
     imagePenIds: inViewImageIds,
-    // 主线程视口可能已变化，携带计算本次图元列表时的快照。
-    viewport: { x, y, scale },
     // 分批打开：主线程收到这条（首屏视口）才开始补后批（见 Meta2d.startProgressiveLoad）
     loadSeq: prog?.loadSeq,
-    // 主线程据此区分视口结果属于新图纸还是上一张图纸
-    openSeq: e.data.openSeq,
   });
 }
 
@@ -441,8 +434,6 @@ function onDataChunk(e: MessageEvent) {
       action: WorkerMessage.UpdateView,
       penIds: calcInViewPens(),
       imagePenIds: inViewImageIds,
-      // 主线程视口可能已变化，携带计算本次图元列表时的快照。
-      viewport: { x, y, scale },
       // 视口没动、内容多了 ⇒ render 必须整屏重画。不带它的话 render 的平移快路径判「位移为零」一笔不画
       // （见 render tryPanBlit 的 view:skip），补进来的图元要等下一次平移才出现
       repaint: true,
@@ -468,8 +459,6 @@ function onTranslateScale(e: MessageEvent) {
     action: WorkerMessage.UpdateView,
     penIds,
     imagePenIds: inViewImageIds,
-    // 主线程视口可能已变化，携带计算本次图元列表时的快照。
-    viewport: { x, y, scale },
     // 第 4.6 步（只量不改行为）：盖一个跨线程可比的时间戳，
     // 让 render 侧能把「一圈往返」里 calc→主线程的那一截单独量出来（结论 29）。
     sentAt: probe.on ? Date.now() : undefined,
@@ -604,25 +593,6 @@ function onPickLinePosition(e: MessageEvent) {
   self.postMessage({ action: WorkerMessage.PickLinePosition, id: e.data.id, point });
 }
 
-/**
- * each 容器只能有一个模板子图元：
- * - 还没有模板：只允许拖入 1 个图元（从图库拖入时 pens 为空，按 1 个算）；
- * - 已有模板：只允许在容器内拖动模板本身，其他图元不能拖入。
- */
-function canDropIntoEach(each: Pen, pens?: Pen[]) {
-  const hasTemplate = each.children?.some((id) => penMap.has(id));
-  if (!pens?.length) {
-    return !hasTemplate;
-  }
-  // 拖动的最外层图元（draggingPens 里带着子孙，父级也在拖动列表里的不算）
-  const ids = new Set(pens.map((p) => p.id));
-  const roots = pens.filter((p) => !p.parentId || !ids.has(p.parentId));
-  if (hasTemplate) {
-    return roots.every((p) => p.parentId === each.id);
-  }
-  return roots.length === 1;
-}
-
 function onDragOver(e: MessageEvent) {
   if (e.data.x == undefined) {
     dockPen = undefined;
@@ -638,9 +608,6 @@ function onDragOver(e: MessageEvent) {
       if (i > -1) {
         pen = undefined;
       }
-    }
-    if (pen?.type === 'each' && !canDropIntoEach(pen, e.data.pens)) {
-      pen = undefined;
     }
 
     dockPen = pen;
@@ -688,20 +655,6 @@ function onPatch(e: MessageEvent) {
   if (e.data.update) {
     newPens.push(...e.data.update);
   }
-  // 滚动容器内的图元增删 / 动了几何：内容范围变了，滚动条长度和位置都会变 ⇒ 整个容器一起重画
-  // （必须在下面删除 penMap 之前找祖先）
-  const scrollContainers = new Map<string, Pen>();
-  const collectScrollContainer = (pen: Pen) => {
-    for (let p = penMap.get(pen.parentId); p; p = p.parentId ? penMap.get(p.parentId) : undefined) {
-      if ((p.type === 'scroll' || p.type === 'each') && p.container) {
-        scrollContainers.set(p.id, p);
-      }
-    }
-  };
-  e.data.add?.forEach(collectScrollContainer);
-  e.data.remove?.forEach(collectScrollContainer);
-  e.data.update?.forEach((pen: Pen) => pen.patchFlag & PatchFlag.Rect && collectScrollContainer(penMap.get(pen.id) || pen));
-  scrollContainers.forEach((pen) => newPens.push(pen));
   if (e.data.remove) {
     for (const pen of e.data.remove) {
       penMap.delete(pen.id);
@@ -929,8 +882,6 @@ function onPatch(e: MessageEvent) {
         p[key] = pen[key];
       }
     }
-    // 文字区域跟随几何用：应用前的位置和尺寸
-    const old = { x: _pen.x, y: _pen.y, width: _pen.width, height: _pen.height };
     Object.assign(_pen, p);
     // patchClone 只保留几何和绘制字段，动画配置需要单独同步到 calc Worker。
     if ('animations' in pen) {
@@ -963,18 +914,6 @@ function onPatch(e: MessageEvent) {
       textBoxs[pen.id] = pen.textBox;
       textBoxs[pen.id].index = pen.index;
       markTextBoxsDirty();
-    } else if (pen.patchFlag & PatchFlag.Rect && textBoxs[pen.id]) {
-      // 动了几何但没带文字区域（如组合 / 容器的子图元跟着平移）：缓存的文字区域还停在旧位置，
-      // 算选中框、脏区时会把旧位置并进来 ⇒ 只平移时跟着平移，尺寸变了先删掉，等 render 重新回报
-      const tb = textBoxs[pen.id];
-      if (old.width === _pen.width && old.height === _pen.height) {
-        const dx = _pen.x - old.x;
-        const dy = _pen.y - old.y;
-        textBoxs[pen.id] = { ...tb, x: tb.x + dx, y: tb.y + dy, ex: tb.ex + dx, ey: tb.ey + dy };
-      } else {
-        delete textBoxs[pen.id];
-      }
-      markTextBoxsDirty();
     }
 
     if (pen.patchFlag & PatchFlag.Rect) {
@@ -1003,14 +942,6 @@ function onPatch(e: MessageEvent) {
       }
     }
   });
-
-  patchGroupAnimations(
-    e.data.update || [],
-    Boolean(
-      e.data.add?.length || e.data.remove?.length ||
-      e.data.update?.some((pen: Pen) => 'parentId' in pen || 'children' in pen),
-    ),
-  );
 
   probe.time('patch:apply', _tApply);
 
@@ -1125,14 +1056,9 @@ function onImageFetched(e: MessageEvent) {
 
 function onTextOutside(e: MessageEvent) {
   for (const id in e.data.textBoxs) {
-    let pen: Pen = penMap.get(id);
-    // render 回报时图元可能已被删除，跳过并清掉旧的文字区域
-    if (!pen) {
-      delete textBoxs[id];
-      markTextBoxsDirty();
-      continue;
-    }
+    let pen: Pen;
     if (e.data.textBoxs[id].x) {
+      pen = penMap.get(id);
       textBoxs[id] = e.data.textBoxs[id];
       textBoxs[id].index = pen.index;
     } else {

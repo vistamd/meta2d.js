@@ -12,8 +12,7 @@ export function snapToPen(this: Meta2d, x: number, y: number) {
 
   if (this.guideLines) {
     for (const line of this.guideLines) {
-      // isVertical 为竖直参考线（pos 是 x 坐标，与标尺绘制一致），吸附图元的 x；否则吸附 y
-      if (!line.isVertical) {
+      if (line.isVertical) {
         const srcY = [this.activeBoundary.y, this.activeBoundary.pivot.y, this.activeBoundary.ey];
         for (const sy of srcY) {
           let offset = sy + y - line.pos;

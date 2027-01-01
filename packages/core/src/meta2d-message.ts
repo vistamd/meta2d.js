@@ -17,7 +17,6 @@ import {
   mouseEnterFns,
   mouseLeaveFns,
   EventType,
-  InteractiveType,
   patchClone,
   PatchFlag,
   Pen,
@@ -32,7 +31,6 @@ import { s8, setter } from './utils';
 import { fetchImage } from './workers/utility/image';
 import { DragAnchorType } from './workers/hover/const';
 import { dispatchEvent } from './meta2d-event';
-import { requestPick } from './meta2d-mouse';
 import { applyCollaboratePatch, onCollaborateCallback } from './workers/utility/collaborate';
 import { probe } from './perf/probe';
 
@@ -80,17 +78,7 @@ export const messageFns: { [key: number]: Function } = {
   [WorkerMessage.PatchRendered]: onPatchRendered,
   [WorkerMessage.DataChunkDone]: onDataChunkDone,
   [WorkerMessage.AnimRendered]: onAnimRendered,
-  [WorkerMessage.DynamicComponentError]: onDynamicComponentError,
-  [WorkerMessage.DynamicComponentTest]: onDynamicComponentTest,
 };
-
-function onDynamicComponentError(this: Meta2d, e: MessageEvent) {
-  this.dynamicComponents.onWorkerError(e.data.error);
-}
-
-function onDynamicComponentTest(this: Meta2d, e: MessageEvent) {
-  this.dynamicComponents.onTestResult(e.data.reqId, e.data.errors);
-}
 
 /** 性能探针回传的等待者，由 meta2d.getPerfReport() 注册 */
 export const perfWaiters = new Map<string, (report: any) => void>();
@@ -182,27 +170,6 @@ function onViewRendered(this: Meta2d, e?: MessageEvent) {
   }
 }
 
-/** 视口集合更新后，校正 DOM 图元的显隐；否则要等下一次平移 / 缩放才会刷新 */
-function syncElementsInView(this: Meta2d, viewport?: { x: number; y: number; scale: number }) {
-  // 上一张图纸的结果，或视口已变化的过期结果都不处理，等最新结果到达，避免先隐藏再显示
-  if (
-    this.viewSeq !== this.loadSeq ||
-    !viewport ||
-    viewport.x !== this.data.x ||
-    viewport.y !== this.data.y ||
-    viewport.scale !== this.data.scale
-  ) {
-    return;
-  }
-  this.reusedPenIds.clear();
-  this.componentElementMap.forEach((elem, id) => {
-    // 只处理显隐与视口集合不一致的图元
-    if ((elem.style.visibility === 'hidden') === this.inViewPenIdSet.has(id)) {
-      this.setElementStyle(elem, this.penMap.get(id));
-    }
-  });
-}
-
 async function onUpdateView(this: Meta2d, e: MessageEvent) {
   if (e.data.resizeId && e.data.resizeId !== this.resizeId) {
     return;
@@ -214,12 +181,13 @@ async function onUpdateView(this: Meta2d, e: MessageEvent) {
   postView.call(this, {
     action: WorkerMessage.UpdateView,
     // vectors 只在 open / addVectors 时同步；随视口消息发送会让 render 的 viewSig 每次平移都序列化全部块定义
-    // 视口必须与 calc 计算 penIds 时一致，避免混用新视口后被 panBlit 误判为无需重绘。
-    data: { ...this.data, ...e.data.viewport, pens: [], vectors: undefined },
+    data: { ...this.data, pens: [], vectors: undefined },
     penIds: e.data.penIds,
     width: e.data.width,
     height: e.data.height,
     // calc 发出这一条的时刻（由 calc 盖章）—— 和下面 `postedAt` 一起量 calc→主线程那一截。
+    // ⚠ 注意 `data` 是**此刻**的 `this.data` 快照，不是 calc 算这一条时的视口：
+    // 第十四轮 42% 的投递视口一动没动，怀疑就出在这个时间差上（§0.5-H18 ⑥）。
     calcSentAt: e.data.sentAt,
     // 内容变了、render 必须整屏重画（见 calc onDataChunk）
     repaint: e.data.repaint,
@@ -241,8 +209,6 @@ async function onUpdateView(this: Meta2d, e: MessageEvent) {
   // 同时维护 Set 镜像（惰性，第一次查询时才建），供 setElementStyle / snapToPen 做 O(1) 成员判定
   t = probe.now();
   this.setInViewPenIds(e.data.penIds);
-  e.data.openSeq != undefined && (this.viewSeq = e.data.openSeq);
-  syncElementsInView.call(this, e.data.viewport);
   probe.time('main:view:set', t);
   // }
 
@@ -252,8 +218,7 @@ async function onUpdateView(this: Meta2d, e: MessageEvent) {
   probe.time('main:view:images', t);
 }
 
-/** extraPens：不在 penMap 里、但也要加载图片的图元（each 实例覆盖了 image 时用） */
-export async function loadImages(this: Meta2d, inViewIds: string[], extraPens?: Pen[]) {
+export async function loadImages(this: Meta2d, inViewIds: string[]) {
   // 判断是否需要加载图形
   const images = new Set<string>();
   const imagePens: Pen[] = [];
@@ -296,8 +261,9 @@ export async function loadImages(this: Meta2d, inViewIds: string[], extraPens?: 
       // 已加载够大的 URL（平移时几乎全是）原来每条视口都给每个 SVG 图元 patchClone 一份再整批丢掉
       svgImages[pen.image].pens.push(pen);
     } else if (pen.type === 'gif') {
-      // play 状态已在 open() 中根据 autoPlay 设置，这里不再修改
-      // 直接使用当前状态
+      if (pen.autoPlay) {
+        pen.play = PlayState.Playing;
+      }
       const gifPen = patchClone(pen, { image: pen.image, play: pen.play });
       if (this.imageStates[pen.image]) {
         // GIF 帧按 URL 复用，但播放器按图元 ID 保存。资源命中缓存时仍要为新进入视口的实例初始化播放器。
@@ -344,7 +310,6 @@ export async function loadImages(this: Meta2d, inViewIds: string[], extraPens?: 
       visit(pen);
     }
   }
-  extraPens?.forEach(visit);
 
   // 克隆必须在第一个 await 之前做完：原来是边收集边克隆，拿到的是此刻的图元状态
   // 「已加载」和「正在加载」的尺寸都要比：缩放时同一个 URL 会有好几个尺寸同时在飞，
@@ -615,16 +580,6 @@ function onPick(this: Meta2d, e: MessageEvent) {
     delete this.hover.container;
   } else if (this.hover) {
     delete this.hover.container;
-    if (this.options.anchorMode < AnchorMode.Drawline) {
-      // 被其他协作者占用的图元同样显示禁止光标
-      const occupied = this.hover.id && this.getPenOccupier(this.penMap.get(this.hover.id));
-      this.topElement.style.cursor =
-        this.hover.disabled === true || occupied
-          ? 'not-allowed'
-          : this.hover.interactive & ~InteractiveType.IgnoreEvent
-            ? 'pointer'
-            : 'default';
-    }
     if (this.hover.interactive) {
       this.renderWorker.postMessage({
         action: WorkerMessage.Hover,
@@ -632,6 +587,10 @@ function onPick(this: Meta2d, e: MessageEvent) {
         boundary: e.data.boundary,
         penIds: e.data.penIds,
       });
+
+      if (this.options.anchorMode < AnchorMode.Drawline) {
+        this.topElement.style.cursor = 'pointer';
+      }
     } else if (lastHover?.interactive) {
       // 从可交互图元移到普通图元时，render Worker 仍保留旧 hoverId，必须显式清除。
       this.renderWorker.postMessage({ action: WorkerMessage.Hover });
@@ -764,7 +723,7 @@ function onPickAnchor(this: Meta2d, e: MessageEvent) {
             : 'pointer'
           : 'default';
     } else if (this.options.anchorMode < AnchorMode.Drawline) {
-      this.topElement.style.cursor = this.hover?.disabled === true ? 'not-allowed' : 'pointer';
+      this.topElement.style.cursor = 'pointer';
     }
     this.hoverType = HoverType.None;
     this.hoverWorker.postMessage({ action: WorkerMessage.PickAnchor });
@@ -873,7 +832,6 @@ function onActive(this: Meta2d, e: MessageEvent) {
   }
 
   this.interactionStateMachine.state = InteractionMode.None;
-  this.syncRuleActiveRect();
 
   if (e.data.boundary && !e.data.update) {
     if (this.options.mode === Mode.Run) {
@@ -975,8 +933,6 @@ function onPatch(this: Meta2d, e: MessageEvent) {
       for (const key in pathVals) {
         setter(pen, key, pathVals[key]);
       }
-      // 路径值需随 update 转发给 render worker，Canvas 绘制的图元（如 pie3D 的 data.0.value）才能刷新
-      item.pathVals = pathVals;
     }
     pen.patchFlag = undefined;
 
@@ -1006,16 +962,6 @@ function onPatch(this: Meta2d, e: MessageEvent) {
       svgResized.push(pen.id);
     }
   });
-  // 父级 visible 不再写入子图元，子孙 DOM 图元的显隐需在父级变化后按有效可见性重新计算
-  update?.forEach((item: Pen) => {
-    if (!('visible' in item)) return;
-    const pen = this.penMap.get(item.id);
-    if (!pen?.children?.length) return;
-    for (const child of getAllChildren(this.penMap, pen)) {
-      const elem = this.componentElementMap.get(child.id);
-      elem && this.setElementStyle(elem, child);
-    }
-  });
   if (hoverGeometryChanged) {
     this.hover = undefined;
     this.hoverTopId = undefined;
@@ -1026,11 +972,6 @@ function onPatch(this: Meta2d, e: MessageEvent) {
     this.hoverCp = undefined;
     this.hoverWorker.postMessage({ action: WorkerMessage.Hover, pen: undefined });
     this.renderWorker.postMessage({ action: WorkerMessage.Hover });
-    // 鼠标仍在画布内且未按下时，按当前位置重新拾取；否则图元尺寸变化（如菜单折叠改宽度）后
-    // hover 一直为空，鼠标不动时再次点击不会派发到图元，必须移动一下才能恢复
-    if (this.lastMove && !this.mousedown) {
-      requestPick.call(this, this.lastMove.x, this.lastMove.y);
-    }
   }
   if (e.data.add) {
     const removedIds = new Set<string>((e.data.remove || []).map((pen: Pen) => pen.id));
@@ -1513,32 +1454,6 @@ async function onDrawingLine(this: Meta2d, e: MessageEvent) {
     action: WorkerMessage.Active,
     pens: [line],
   });
-  // 仅手动绘线接入锚点或拖动端点改变连接时通知；取消回滚和路径编辑不发送。
-  if (!e.data.rollback && !e.data.controlPointDrag && (isNewLine || dragEndpoint)) {
-    const previous = isNewLine ? undefined : beforeUpdate?.find((pen) => pen.id === line.id);
-    for (const endpoint of ['from', 'to'] as const) {
-      // 已有线只检查本次拖动的端点；拐点和控制柄调整不涉及连接关系。
-      if (!isNewLine && (!dragEndpoint || e.data.controlPointDrag || (endpoint === 'from') !== dragFrom)) continue;
-      if (endpoint === 'to' && (previous?.anchors?.length || 0) <= 1 && (line.anchors?.length || 0) <= 1) continue;
-      const oldAnchor = endpoint === 'from' ? previous?.anchors?.[0] : previous?.anchors?.at(-1);
-      const newAnchor = endpoint === 'from' ? line.anchors?.[0] : line.anchors?.at(-1);
-      if (oldAnchor?.connectedPen === newAnchor?.connectedPen && oldAnchor?.connectedAnchor === newAnchor?.connectedAnchor) continue;
-      if (oldAnchor?.connectedPen && oldAnchor.connectedAnchor) {
-        const pen = this.penMap.get(oldAnchor.connectedPen);
-        this.emitter.emit('disconnectLine', {
-          line, lineAnchor: newAnchor || oldAnchor, pen,
-          anchor: pen?.anchors?.find((item) => item.id === oldAnchor.connectedAnchor),
-        });
-      }
-      if (newAnchor?.connectedPen && newAnchor.connectedAnchor) {
-        const pen = this.penMap.get(newAnchor.connectedPen);
-        this.emitter.emit('connectLine', {
-          line, lineAnchor: newAnchor || oldAnchor, pen,
-          anchor: pen?.anchors?.find((item) => item.id === newAnchor.connectedAnchor),
-        });
-      }
-    }
-  }
 }
 
 function noticeDrawImages(this: Meta2d, imageMap: any, pens: Pen[]) {
@@ -1591,8 +1506,7 @@ function noticePlayGif(this: Meta2d, gifMap: any, pens: Pen[]) {
     const current = this.penMap.get(pen.id);
     if (current?.type === 'gif' && current.image === pen.image) {
       this.gifPlayerImages.set(pen.id, pen.image);
-      // pen 已经包含 image，只需要更新 play 状态
-      currentPens.push(patchClone(pen, { image: pen.image, play: current.play }));
+      currentPens.push(pen);
     }
   }
 
@@ -1656,8 +1570,11 @@ function onMessageCallback(this: Meta2d, e: MessageEvent) {
     return;
   }
 
-  // 编辑态也实时刷新数据；标记 fromData，业务层据此不计入图纸修改（不影响保存 dot）
-  this.setValue(e.data.values, { ...e.data.options, fromData: true });
+  if (this.options.mode === Mode.Edit) {
+    return;
+  }
+
+  this.setValue(e.data.values, e.data.options);
 }
 
 function onMagnifier(this: Meta2d, e: MessageEvent) {
@@ -1713,14 +1630,11 @@ function onRenderAnimation(this: Meta2d, e: MessageEvent) {
   // M4 第 1 步：一帧合成一条（batch）时，逐条摘下 updatedPens，整批转发一次，再一次性 setValue
   if (e.data.batch) {
     let all: any[] | undefined;
-    const elements = new Map<string, Pen>();
     for (const item of e.data.batch) {
       if (item.updatedPens?.length) {
         (all || (all = [])).push(...item.updatedPens);
       }
-      for (const pen of item.elementPens || []) elements.set(pen.id, pen);
       item.updatedPens = undefined;
-      item.elementPens = undefined;
     }
     const _tR = probe.now();
     this.renderWorker.postMessage(e.data);
@@ -1728,10 +1642,6 @@ function onRenderAnimation(this: Meta2d, e: MessageEvent) {
     const _tH = probe.now();
     this.hoverWorker.postMessage(e.data);
     probe.time('main:fwd:hover', _tH);
-    for (const pen of elements.values()) {
-      const elem = this.componentElementMap.get(pen.id);
-      elem && this.setElementStyle(elem, { ...this.penMap.get(pen.id), ...pen });
-    }
     if (all?.length) {
       const _tV = probe.now();
       this.setValue(all);
@@ -1740,21 +1650,15 @@ function onRenderAnimation(this: Meta2d, e: MessageEvent) {
     return;
   }
 
-  const { updatedPens, elementPens } = e.data;
+  const { updatedPens } = e.data;
 
   e.data.updatedPens = undefined;
-  e.data.elementPens = undefined;
   const _tR = probe.now();
   this.renderWorker.postMessage(e.data);
   probe.time('main:fwd:render', _tR);
   const _tH = probe.now();
   this.hoverWorker.postMessage(e.data);
   probe.time('main:fwd:hover', _tH);
-
-  for (const pen of elementPens || []) {
-    const elem = this.componentElementMap.get(pen.id);
-    elem && this.setElementStyle(elem, { ...this.penMap.get(pen.id), ...pen });
-  }
 
   if (updatedPens?.length) {
     const _tV = probe.now();

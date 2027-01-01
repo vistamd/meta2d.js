@@ -9,6 +9,9 @@
     <t-tab-panel :value="3" :label="$t('交互')">
       <PenEvents />
     </t-tab-panel>
+    <t-tab-panel :value="4" :label="$t('数据')">
+      <DataPanel />
+    </t-tab-panel>
   </t-tabs>
 </template>
 <script lang="ts" setup>
@@ -17,6 +20,7 @@ import PenAnimates from './PenAnimates.vue';
 
 import PenAppearance from './PenAppearance.vue';
 import PenEvents from './PenEvents.vue';
+import DataPanel from './components/DataPanel.vue';
 
 const tab = ref(1);
 </script>

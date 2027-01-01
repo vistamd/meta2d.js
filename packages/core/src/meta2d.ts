@@ -19,14 +19,8 @@ import {
   PlayState,
   InteractionMode,
 } from './types';
-import {
-  GroupStylePropSet,
-  RotateCursors,
-  collaborateIdleHideTime,
-  collaboratePageKeys,
-  defaultOptions,
-} from './const';
-import { KeydownFns, releaseContainerSelectKey, translatePens } from './meta2d-keyevent';
+import { RotateCursors, collaboratePageKeys, defaultOptions } from './const';
+import { KeydownFns, translatePens } from './meta2d-keyevent';
 import { loadImages, messageFns, perfWaiters } from './meta2d-message';
 import { PerfReport } from './perf/types';
 import { probe } from './perf/probe';
@@ -57,22 +51,18 @@ import {
   handleClick,
   InteractionStateMachine,
   HoverTypeHandler,
-  updateTransformedConnectedLines,
 } from './meta2d-mouse';
 import { snapToPen } from './meta2d-service';
 import {
-  PenActionType,
   createFns,
   afterUpdateFns,
   beforeUpdateFns,
   changeThemeFns,
-  localeChangeFns,
   calcLineRect,
   dealData,
   destroyFns,
   dragoverFns,
   defaultAnchorFns,
-  registeredPenTypes,
   dropFns,
   getBoundary,
   mouseDownFns,
@@ -92,14 +82,6 @@ import {
   planNormalizeLayers,
   planToFrontOrBack,
   planAppendToParent,
-  isFlexContainer,
-  isTinyPen,
-  relayoutFlexContainers,
-  FlexRelayoutKeys,
-  fitAxis,
-  partialPatchItem,
-  definedGeometry,
-  canPartialPatch,
   Rect,
   toPngFns,
   wheelFns,
@@ -122,16 +104,12 @@ import {
   TextDecoration,
   gradientToCss,
   getAllPens,
-  isClipContainer,
   makePensId,
   outermostPens,
   flipPen,
-  rotatePen,
   translatePen,
-  resizePen,
   translateRect,
   Padding,
-  formatPadding,
   PenCategory,
   ConnectLine,
   Animation,
@@ -144,58 +122,24 @@ import {
   collectVectorRefs,
 } from './models';
 import { addPath, getPathBBoxCache, getPathBBoxs } from './workers/utility/svg';
-import {
-  collapseAllEach,
-  EachRuntime,
-  expandAllEach,
-  onEachPatchApplied,
-  prepareEachValues,
-  previewAllEach,
-  registerEachHooks,
-  renderEach,
-  scheduleEachPreview,
-} from './models/container/each';
-import {
-  findScrollContainer,
-  getScrollRange,
-  pauseAutoScroll,
-  ScrollRuntime,
-  scrollPenBy,
-  scrollPenTo,
-  startAllAutoScroll,
-  startAutoScroll,
-  stopAllAutoScroll,
-  stopAutoScroll,
-} from './models/container/scroll';
 import { getLocalVars, getter, s8 } from './utils';
-import { isEffectiveVisible, resizeAnchor, updateConnectedLines } from './models/pen/service';
 
 import { penDefines } from './diagrams';
-import { DynamicComponentManager, DynamicRegisterResult } from './dynamic/manager';
-import type { DynamicComponentDef, DynamicComponentError } from './dynamic/runtime';
 import { elideDefaultAnchors } from './diagrams/base';
-import { baseElementDefines, cacheElements } from './diagrams/base/elements';
+import { baseElementDefines } from './diagrams/base/elements';
 import { initializeMeta2d } from './diagrams/initializer';
 
 import { default as mitt, Emitter } from 'mitt';
 import { snapdom } from '@zumer/snapdom';
 import { executeActions, shouldExecute, isRelated } from './meta2d-event';
 import { Dialog } from './component/dialog';
-import { Popconfirm } from './component/popconfirm';
 import { Tooltip } from './component/tooltip';
-import { MessageBox, MessageOptions, closeAll, refreshMessageBoxes } from './component/messageBox';
+import { MessageBox, MessageOptions, closeAll } from './component/messageBox';
 import { ViewMap } from './map';
 import { registerSvgDraws } from './utils/svg/registry';
 import { themeManager, type ThemeInput } from './utils/theme';
 import { loadFonts as loadFontResources } from './workers/utility/fonts';
 import { injectIconfontCss } from './workers/utility/iconfont';
-import {
-  addLocale as addLocaleModule,
-  getLocaleSnapshot,
-  onLocaleChange,
-  setLocale as setLocaleModule,
-  type Meta2dTranslations,
-} from './locale';
 import {
   resetCollaborateColors,
   sanitizeCollaborateDatasource,
@@ -219,6 +163,54 @@ const ProgressiveStartTimeout = 1500;
 
 const ClipboardName = 'le5le-clipboard';
 
+/**
+ * setValue 队列的差量条目（见 Meta2d.valsToPens 的 partial）。
+ * 动几何时要带上 calc 维护网格 / 算脏区用的整套几何：取 patchClone 那组字段里**有值的** ——
+ * 没值的不带：calc 收到后自己 patchClone 一遍（缺的照样是 undefined，与原来等价）；render 是
+ * Object.assign，带上 undefined 反而会把它自己算出来的字段抹掉。
+ */
+function partialPatchItem(pen: Pen, val: IValue, geometry: boolean, patchFlag: PatchFlag): Pen {
+  let item: Pen;
+  if (geometry) {
+    item = definedGeometry(pen, patchFlag);
+    // calc onPatch 的 Rect 分支要用（原来随整图元快照一起到）
+    pen.container && (item.container = pen.container);
+    pen.textBox && (item.textBox = pen.textBox);
+  } else {
+    item = { id: pen.id, type: pen.type, index: pen.index, interactive: pen.interactive, patchFlag } as Pen;
+  }
+  for (const k in val) {
+    if (k.indexOf('.') === -1) {
+      item[k] = pen[k];
+    } else {
+      // 'a.b' 由主线程 onPatch 用 setter 落到图元上（与整图元快照里的 pathVals 同一条路），这里只带本次的
+      (item.pathVals ??= {})[k] = val[k];
+    }
+  }
+  // render 只在 update 带 text 时重算文字行 / 文字框（整图元快照恒带 text）：改 fontSize / textAlign 等也要重排
+  if (pen.text != undefined) {
+    item.text = pen.text;
+  }
+  return item;
+}
+
+/** patchClone 那组字段里有值的（理由见 partialPatchItem） */
+function definedGeometry(pen: Pen, patchFlag: PatchFlag): Pen {
+  const full = patchClone(pen, { patchFlag });
+  const item = {} as Pen;
+  for (const k in full) {
+    if (full[k] !== undefined) {
+      item[k] = full[k];
+    }
+  }
+  return item;
+}
+
+/** 插件图元的 beforeUpdate / afterUpdate、DOM 图元的 setElementStyle 一直按整图元快照工作 ⇒ 不走差量 */
+function canPartialPatch(pen: Pen) {
+  return !beforeUpdateFns[pen.type] && !afterUpdateFns[pen.type] && pen.category !== PenCategory.HtmlElement;
+}
+
 const WindowResizeLayoutStyles = ['flex', 'width', 'height', 'box-sizing'] as const;
 const WindowResizeDisplayStyles = ['visibility', 'pointer-events'] as const;
 type WindowResizeStyleProperty = (typeof WindowResizeLayoutStyles)[number] | (typeof WindowResizeDisplayStyles)[number];
@@ -234,8 +226,6 @@ export class Meta2d extends HTMLElement {
   inputElement: HTMLElement;
 
   dialog?: Dialog;
-  popconfirm?: Popconfirm;
-  eventConfirmQueue: Promise<void> = Promise.resolve();
   tooltip?: Tooltip;
   resizeObserver?: ResizeObserver;
   private viewportWidth = 0;
@@ -250,7 +240,6 @@ export class Meta2d extends HTMLElement {
   private windowResizeStyles?: Record<WindowResizeStyleProperty, WindowResizeStyle>;
   private windowResizeViewHandler?: (payload?: { resizeId?: number }) => void;
   private initialized = false;
-  private removeLocaleListener?: () => void;
   private connectionId = 0;
   resizeId = 0;
 
@@ -259,14 +248,10 @@ export class Meta2d extends HTMLElement {
   options: Options = structuredClone(defaultOptions);
 
   penMap: Map<string, Pen> = new Map();
-  // each 循环容器运行时表（$item / $index / $length），不保存、不进历史
-  eachRuntime = new EachRuntime();
   // EventType.Message 消息名索引：key=消息名, value=[{penId, event}]
   messageEventMap: Map<string, Array<{ penId: string; event: Event }>> = new Map();
   componentElementMap: Map<string, HTMLElement> = new Map();
   componentInstanceMap: Map<string, any> = new Map();
-  /** 动态组件（AI 自研组件）管理器，见 dynamic/manager.ts */
-  readonly dynamicComponents = new DynamicComponentManager(this);
   map?: ViewMap;
 
   renderWorker: Worker;
@@ -386,14 +371,6 @@ export class Meta2d extends HTMLElement {
   /** hover worker 已拿到（或正在拿）的拖拽预览图尺寸，按 URL；非 SVG 为 Infinity（loadDragImages） */
   hoverImageSizes = new Map<string, number>();
   guideLines: GuideLine[] = [];
-  /** 鼠标移入标尺时的实时刻度线 */
-  ruleHoverLine?: GuideLine;
-  /** 正在拖动的参考线：moved 是否已移动，fromRule 是否从标尺区域开始拖动 */
-  draggingGuideLine?: { line: GuideLine; moved: boolean; fromRule: boolean };
-  /** 鼠标是否悬停在参考线上（用于设置 / 恢复光标） */
-  guideLineCursor = false;
-  /** 上次同步给标尺的选中区域，用于去重 */
-  ruleActiveRectKey = '';
   lastMagnifierCall = 0;
 
   clientRect: DOMRect;
@@ -413,20 +390,12 @@ export class Meta2d extends HTMLElement {
   dragStart?: { x: number; y: number };
   dropPen?: Pen;
 
-  /** 编辑态按住 C 键：配合框选创建容器，松开 C 取消 */
-  containerSelectKeyDown = false;
-  /** 正在按住 C 键框选创建容器（松开鼠标前完成才创建） */
-  containerSelecting = false;
-
   textBoxs: any = {}; // 文字实际的绘画区域。主要用于文字溢出，当文字溢出时，textBoxs将超出textRects
 
   textInputting?: string; // 不为空表示正在进行文本输入，值为pen的id
   textAdd?: boolean; // 是否新增文本。主要用于连线文字输入
 
   patchQueue: IValue[] = [];
-  // fillView 运行时状态：自适应容器的原始矩形（计算基准），以及窗口变化时的重算回调
-  private fillOrigins?: Map<string, Rect>;
-  private fillViewHandler?: () => void;
   private queueTimer: any;
   private queueConsume: any;
   /**
@@ -449,13 +418,7 @@ export class Meta2d extends HTMLElement {
   queuedUpdates = new Map<number, Pen[]>();
 
   /** 第几次 open（分批打开用来认出是不是这一次的回话，见 planProgressiveLoad） */
-  loadSeq = 0;
-  /** 已收到视口结果的那次 open 的序号；与 loadSeq 不等时，inViewPenIds 还是上一张图纸的 */
-  viewSeq = 0;
-  /** 切换图纸时复用的 DOM 图元：新图纸的视口结果返回前保持显示，避免闪烁 */
-  reusedPenIds = new Set<string>();
-  /** 切换图纸期间等待复用的 DOM 元素（iframe、嵌入子画布） */
-  cachedElements = new Set<HTMLElement>();
+  private loadSeq = 0;
   /** 分批打开中：还没补给 worker 的后批 */
   private pendingLoad?: {
     seq: number;
@@ -493,7 +456,7 @@ export class Meta2d extends HTMLElement {
     return this._inViewPenIdSet;
   }
   /** 惰性缓存；undefined = 集合已换、还没人查过 */
-  _inViewPenIdSet: Set<string> | undefined = new Set();
+  private _inViewPenIdSet: Set<string> | undefined = new Set();
 
   /** 整体替换视口集合，保持数组与 Set 一致 */
   setInViewPenIds(ids: string[]) {
@@ -530,24 +493,19 @@ export class Meta2d extends HTMLElement {
     return ['theme', 'rule', 'scroll'];
   }
 
-  onCopy = async (e?: KeyboardEvent | ClipboardEvent) => {
+  onCopy = async (e?: KeyboardEvent) => {
     if (!this.activePens?.length) {
       return;
     }
-    if (e && 'key' in e && !e.ctrlKey && !e.metaKey) {
+    if (e && !e.ctrlKey && !e.metaKey) {
       return;
     }
 
     // 剪贴板里就是完整的一份：选中图元连同全部子孙，先序（父在前）。
     // 先去掉祖先也被选中的图元，否则子图元可能排在父图元前面，粘贴后层级就不是「父在前」了。
-    const add: Pen[] = getAllPens(this.penMap, outermostPens(this.penMap, this.activePens)).map((pen) => {
-      const copy = structuredClone(pen);
-      // 滚动位置、each 实例表是运行时状态，粘贴出来的容器重新生成
-      delete copy.scrollOffset;
-      delete copy.eachView;
-      delete copy.eachHover;
-      return copy;
-    });
+    const add: Pen[] = getAllPens(this.penMap, outermostPens(this.penMap, this.activePens)).map((pen) =>
+      structuredClone(pen),
+    );
 
     if (!this.activeBoundary.pivot) {
       this.activeBoundary.pivot = {
@@ -570,7 +528,6 @@ export class Meta2d extends HTMLElement {
     } else {
       localStorage.setItem(ClipboardName, clipboard);
     }
-    this.emitter.emit('copy', { pens: add, source: 'clipboard' });
   };
 
   onCut = (e?: KeyboardEvent) => {
@@ -637,9 +594,7 @@ export class Meta2d extends HTMLElement {
     }
 
     makePensId(add);
-    if (await this.addPens(add, Mode.Edit)) {
-      this.emitter.emit('paste', { pens: add });
-    }
+    this.addPens(add, Mode.Edit);
   };
 
   constructor() {
@@ -701,10 +656,6 @@ export class Meta2d extends HTMLElement {
           text-align: center;
           caret-color: #f5222d;
         }
-        #input:empty {
-          /* 空内容没有可参与 flex 对齐的文本行，覆盖内联满高，让外层按文字对齐方式定位光标。 */
-          height: 1lh !important;
-        }
         #input::selection {
           background: #9fffbe;
         }
@@ -734,7 +685,6 @@ export class Meta2d extends HTMLElement {
     this.createCalcWorker();
     this.createHoverWorker();
     this.createUtilityWorker();
-    this.initLocale();
     this.setOptions(this.options);
     this.registerDefault();
     this.topElement.focus();
@@ -751,38 +701,6 @@ export class Meta2d extends HTMLElement {
     // 监听所有 emitter 事件，将消息名匹配的 EventType.Message 事件派发给对应 pen
     // 索引由 initMessageEvents() 在 open() 后建立，避免每次 emit 全量遍历 penMap
     this.emitter.on('*', this.dispatchMessageEvents);
-    // each 编辑态预览：等编辑操作的补丁回声写回 penMap 后再刷新
-    this.emitter.on('patchApplied', this.handleEachPatchApplied);
-  }
-
-  private handleEachPatchApplied = (e?: { seq?: number }) => onEachPatchApplied.call(this, e?.seq);
-
-  private initLocale() {
-    this.removeLocaleListener = onLocaleChange((locale, translations) => this.updateLocale(locale, translations));
-    const { locale, translations } = getLocaleSnapshot();
-    this.updateLocale(locale, translations);
-  }
-
-  private updateLocale(locale: string, translations: Record<string, string>) {
-    const message = { action: WorkerMessage.Locale, locale, translations };
-    this.renderWorker?.postMessage(message);
-    this.hoverWorker?.postMessage(message);
-    this.dialog?.refreshLocale();
-    this.tooltip?.refresh();
-    refreshMessageBoxes(this);
-    for (const pen of this.penMap.values()) {
-      localeChangeFns[pen.type]?.call(this, pen);
-    }
-  }
-
-  /** 设置全局显示语言，并刷新当前页面中已创建的画布实例。 */
-  setLocale(locale: string) {
-    setLocaleModule(locale);
-  }
-
-  /** 合并指定语言的翻译词条；若该语言正处于启用状态，会立即刷新显示。 */
-  addLocale(locale: string, translations: Meta2dTranslations) {
-    addLocaleModule(locale, translations);
   }
 
   private initDom(shadowRoot: ShadowRoot) {
@@ -849,7 +767,6 @@ export class Meta2d extends HTMLElement {
     this.clientRect = this.topElement.getBoundingClientRect();
 
     this.tooltip = new Tooltip(this);
-    this.popconfirm = new Popconfirm(this);
   }
 
   private preventEvent(e: MouseEvent) {
@@ -1036,10 +953,7 @@ export class Meta2d extends HTMLElement {
 
   private registerDefault() {
     registerSvgDraws(this, penDefines);
-    // each 实例的鼠标钩子（命中、悬停、点击），见 models/container/each.ts
-    registerEachHooks();
     for (const item of penDefines) {
-      registeredPenTypes.add(item.type);
       if (item.defaultAnchorFn) {
         defaultAnchorFns[item.type] = item.defaultAnchorFn;
       }
@@ -1089,9 +1003,6 @@ export class Meta2d extends HTMLElement {
       if (item.changeTheme) {
         changeThemeFns[item.type] = item.changeTheme;
       }
-      if (item.localeChange) {
-        localeChangeFns[item.type] = item.localeChange;
-      }
       if (item.destroy) {
         destroyFns[item.type] = item.destroy;
       }
@@ -1107,7 +1018,6 @@ export class Meta2d extends HTMLElement {
 
       registerSvgDraws(this, penDefines);
       for (const item of penDefines) {
-        registeredPenTypes.add(item.type);
         if (item.defaultAnchorFn) {
           defaultAnchorFns[item.type] = item.defaultAnchorFn;
         }
@@ -1157,9 +1067,6 @@ export class Meta2d extends HTMLElement {
         if (item.changeTheme) {
           changeThemeFns[item.type] = item.changeTheme;
         }
-        if (item.localeChange) {
-          localeChangeFns[item.type] = item.localeChange;
-        }
         if (item.destroy) {
           destroyFns[item.type] = item.destroy;
         }
@@ -1184,69 +1091,20 @@ export class Meta2d extends HTMLElement {
 
       // 如果已经加载了数据，触发重新渲染以显示新注册的图元
       if (this.penMap.size > 0) {
-        this.render();
+        const penIds = Array.from(this.penMap.keys());
+        this.renderWorker.postMessage({
+          action: WorkerMessage.UpdateView,
+          penIds,
+        });
       }
     } catch (e) {
       console.error('注册图形库错误：', e);
     }
   }
 
-  registerDynamicComponent(def: DynamicComponentDef, broadcast = true): DynamicRegisterResult {
-    const result = this.dynamicComponents.register(def);
-    if (result.success && result.def && broadcast && this.collaborate) {
-      this.utilityWorker.postMessage({
-        action: WorkerMessage.Patch,
-        patch: { documentData: { dynamicComponents: { upsert: [result.def] } } },
-      });
-    }
-    return result;
-  }
-
-  unregisterDynamicComponent(name: string, removePens = false, broadcast = true) {
-    if (broadcast && this.collaborate && this.dynamicComponents.has(name)) {
-      this.utilityWorker.postMessage({
-        action: WorkerMessage.Patch,
-        patch: { documentData: { dynamicComponents: { remove: [name] } } },
-      });
-    }
-    return this.dynamicComponents.unregister(name, removePens);
-  }
-
-  getDynamicComponent(name: string): DynamicComponentDef | undefined {
-    return this.dynamicComponents.get(name);
-  }
-
-  getDynamicComponents(): DynamicComponentDef[] {
-    return this.dynamicComponents.list();
-  }
-
-  /** 动态组件最近的编译 / 运行时错误（含 render 线程上报的绘制错误） */
-  getDynamicComponentErrors(name?: string): DynamicComponentError[] {
-    return this.dynamicComponents.getErrors(name);
-  }
-
-  /** 按组件定义生成可直接 addPens 的图元数据（默认属性值 + 可绑定属性 properties） */
-  createDynamicComponentPen(name: string, overrides?: Record<string, any>): Pen | undefined {
-    return this.dynamicComponents.createPen(name, overrides);
-  }
-
-  /**
-   * 试渲染动态组件并返回错误（canvas 在 render 线程离屏执行，不受视口影响；dom 在脱离文档的容器中执行）。
-   * @param pens 试渲染使用的图元，缺省为已有实例（最多 3 个）或默认属性
-   */
-  testDynamicComponent(name: string, pens?: Pen[]) {
-    return this.dynamicComponents.test(name, pens);
-  }
-
-  /** 触发图元的组件事件（执行 type 为 eventName 的图元事件，仅运行态），事件 JS 中通过 pen.calculative.eventData 读取 data */
-  triggerPenEvent(pen: Pen, eventName: string, data?: any) {
-    this.dynamicComponents.emit(pen, eventName, data);
-  }
-
   // 注册HTML Element图元，仅用于不需要离屏canvas线程渲染的外部HTML元素
   registerElement(elemDefines: any[]) {
     for (const item of elemDefines) {
-      registeredPenTypes.add(item.type);
       if (item.defaultAnchorFn) {
         defaultAnchorFns[item.type] = item.defaultAnchorFn;
       }
@@ -1280,9 +1138,6 @@ export class Meta2d extends HTMLElement {
       }
       if (item.changeTheme) {
         changeThemeFns[item.type] = item.changeTheme;
-      }
-      if (item.localeChange) {
-        localeChangeFns[item.type] = item.localeChange;
       }
       if (item.destroy) {
         destroyFns[item.type] = item.destroy;
@@ -1493,11 +1348,7 @@ export class Meta2d extends HTMLElement {
   open(data?: Meta2dData) {
     // 输入中换数据：先退出输入，否则之后失焦触发的 exitTextInput 会去读已不存在的图元
     this.cancelTextInput();
-    // 先保留 iframe 和嵌入子画布，新图纸中有相同内容时直接复用，避免重新加载
-    cacheElements(this);
     this.clearComponentElements();
-    // 换图纸后旧的自适应基准与重算回调失效
-    this.resetFillView();
     this.penMap.clear();
     this.actions = [];
     this.actionIndex = -1;
@@ -1507,9 +1358,7 @@ export class Meta2d extends HTMLElement {
     this.hoverBoundary = undefined;
     this.activeBoundary = undefined;
     this.activePens = [];
-    this.syncRuleActiveRect();
     this.guideLines = [];
-    this.draggingGuideLine = undefined;
     this.imageStates = {};
     this.gifPlayerImages.clear();
     this.gifLoadingPens.clear();
@@ -1537,8 +1386,6 @@ export class Meta2d extends HTMLElement {
     // 旧图纸可能仍携带网格和标尺字段；运行配置现统一由 options 管理。
     delete pageData.grid;
     delete pageData.rule;
-    const dynamicComponents = pageData.dynamicComponents;
-    delete pageData.dynamicComponents;
     this.data = {
       x: 0,
       y: 0,
@@ -1557,16 +1404,7 @@ export class Meta2d extends HTMLElement {
     if (!this.data.scale) {
       this.data.scale = 1;
     }
-    this.dynamicComponents.load(dynamicComponents);
     const animatePens = dealData(this.data.pens, this.penMap);
-    // 设置 GIF 初始播放状态：只根据 autoPlay 配置决定
-    // pen.play 是运行时属性，不从图纸数据加载
-    for (const pen of this.penMap.values()) {
-      if (pen.type === 'gif') {
-        // 根据 autoPlay 设置初始播放状态
-        pen.play = pen.autoPlay ? PlayState.Playing : PlayState.None;
-      }
-    }
     this.initMessageEvents();
     this.data.paths && getPathBBoxs(this.data.paths);
     setVectors(this.data.vectors);
@@ -1603,7 +1441,6 @@ export class Meta2d extends HTMLElement {
         canvasHeight: this.renderCanvas.clientHeight,
         progressive: load && { loadSeq: load.seq, total: load.total, bounds: load.bounds },
         defaultAnchors: elided.mask,
-        openSeq: this.loadSeq,
       });
     } finally {
       elided.restore();
@@ -1650,8 +1487,6 @@ export class Meta2d extends HTMLElement {
         // 仅把模拟所需字段传入 utility worker，避免传递完整图元中的运行时对象。
         pens: this.getMockPens(),
       },
-      // 主题会补齐标尺颜色，需同步给 worker，避免与主线程配置不一致
-      options: { rule: this.options.rule },
       guideLines: this.guideLines,
     });
 
@@ -1671,16 +1506,6 @@ export class Meta2d extends HTMLElement {
 
     if (animatePens.length) {
       this.startAnimate(animatePens);
-    }
-    // 打开图纸时：上一张图纸的 each 运行时数据、滚动位置、自动滚动作废；运行态直接生成实例表并开始播放
-    this.eachRuntime.clear();
-    this.scrollOffsets.clear();
-    this.scrollRuntime.autoScrolls.clear();
-    if (this.options.mode === Mode.Run) {
-      expandAllEach.call(this);
-      startAllAutoScroll.call(this);
-    } else {
-      previewAllEach.call(this);
     }
     this.emitter.emit('opened');
   }
@@ -1920,22 +1745,6 @@ export class Meta2d extends HTMLElement {
     );
   }
 
-  /** 收集发送数据动作中的物联网属性，只下发、没有绑定的图纸也需要建立连接。 */
-  private getIotSends() {
-    const sends: { datasourceId?: string; key: string }[] = [];
-    for (const pen of this.penMap.values()) {
-      const events = [...(pen.events || []), ...(pen.triggers || []).flatMap((trigger) => trigger.events || [])];
-      for (const action of events.flatMap((event) => event.actions || [])) {
-        const { datasource, data } = action.payload || {};
-        if (action.type !== PenActionType.SendData || datasource?.type !== 'IOT' || !Array.isArray(data)) {
-          continue;
-        }
-        data.forEach((item: any) => item?.prop && sends.push({ datasourceId: datasource.id, key: item.prop }));
-      }
-    }
-    return sends;
-  }
-
   // 打开图纸时启动通信连接。stopAll 用于先取消上一张图纸的运行态连接。
   startConnections(stopAll?: boolean) {
     if (stopAll) {
@@ -1947,7 +1756,6 @@ export class Meta2d extends HTMLElement {
       datasources: this.data.datasources,
       boundDataPoints: this.data.boundDataPoints,
       bindings: this.getBindings(),
-      sends: this.getIotSends(),
       vars: this.getCommunicationVars(),
       stopAll,
     });
@@ -2016,50 +1824,37 @@ export class Meta2d extends HTMLElement {
     });
   }
 
-  /**
-   * 添加或更新数据源数据，返回存储后的数据源（新增时可取到生成的 id）。
-   * 更新为整体替换，不与旧对象合并，避免已删除的配置字段残留。
-   * 本方法不处理通信连接，调用方按操作显式调用：
-   * - 新增/编辑连接信息：startConnect
-   * - 开启/关闭：setDatasourceEnable
-   * - 数据点变化：updateConnectDataPoints
-   * 删除数据源（deleteDatasource）会自动断开，因为数据源已不存在，连接不能保留。
-   */
-  addOrUpdateDatasource(datasource: Datasource, broadcast = true): Datasource {
+  // 添加或更新数据源。已有 SQL 查询立即刷新，其他数据源在下次打开图纸时生效。
+  addOrUpdateDatasource(datasource: Datasource, broadcast = true) {
     if (datasource.collaborator) {
       this.collaborate = true;
     } else {
       this.data.datasources = this.data.datasources || [];
-      if (!datasource.id) {
+
+      if (datasource.id) {
+        const ds = this.data.datasources.find((d) => d.id === datasource.id);
+        if (ds) {
+          Object.assign(ds, datasource);
+          datasource = ds;
+        } else {
+          this.data.datasources.push(datasource);
+        }
+      } else {
         datasource.id = s8();
         datasource.key = datasource.id;
-      }
-      const index = this.data.datasources.findIndex((d) => d.id === datasource.id);
-      if (index > -1) {
-        this.data.datasources[index] = datasource;
-      } else {
         this.data.datasources.push(datasource);
       }
     }
-    this.broadcastDatasource(datasource, broadcast);
-    return datasource;
-  }
-
-  // 开启或关闭数据源：更新 enable 标记，并立即建立或断开连接
-  setDatasourceEnable(id: string, enable: boolean, broadcast = true) {
-    const datasource = this.data.datasources?.find((d) => d.id === id);
-    if (!datasource) return;
-    datasource.enable = enable;
-    this.broadcastDatasource(datasource, broadcast);
-    if (enable) {
-      this.startConnect(id);
-    } else {
-      this.stopConnect(id);
+    if (datasource.enable === false) {
+      this.stopConnect(datasource.id);
+    } else if (datasource.type === 'SQL') {
+      // 画布配置可能包含 Vue Proxy，发送纯数据快照，避免 DataCloneError。
+      this.utilityWorker.postMessage({
+        action: WorkerMessage.AddOrUpdateConnect,
+        datasource: JSON.parse(JSON.stringify(datasource)),
+      });
     }
-  }
 
-  // 协作模式下把数据源变更广播给其他协作者
-  private broadcastDatasource(datasource: Datasource, broadcast: boolean) {
     if (broadcast && this.collaborate && !datasource.collaborator) {
       this.utilityWorker.postMessage({
         action: WorkerMessage.Patch,
@@ -2072,21 +1867,12 @@ export class Meta2d extends HTMLElement {
     }
   }
 
-  // silent：仅入房让其他成员看到自己，不接收实时编辑和成员消息
-  joinRoom(url: string, readonly?: boolean, silent?: boolean) {
+  joinRoom(url: string, readonly?: boolean) {
     resetCollaborateColors();
     this.collaboratePointers.clear();
     this.hoverWorker?.postMessage({ action: WorkerMessage.Collaborate, clear: true });
     this.collaborate = true;
-    this.utilityWorker.postMessage({ action: WorkerMessage.JoinRoom, url, readonly, silent });
-  }
-
-  // 退出当前协作房间（切换页面等场景），不会自动重连
-  leaveRoom() {
-    this.collaborate = undefined;
-    this.collaboratePointers.clear();
-    this.hoverWorker?.postMessage({ action: WorkerMessage.Collaborate, clear: true });
-    this.utilityWorker.postMessage({ action: WorkerMessage.LeaveRoom });
+    this.utilityWorker.postMessage({ action: WorkerMessage.JoinRoom, url, readonly });
   }
 
   deleteDatasource(id: string, broadcast = true) {
@@ -2102,39 +1888,15 @@ export class Meta2d extends HTMLElement {
     }
   }
 
-  // 按数据源当前配置（重新）建立连接：先断开旧连接再连接；已关闭或按需连接的只断开。
+  // 连接统一在打开图纸时建立。保留此方法以兼容旧调用，但不在运行期间创建连接。
   startConnect(id: string) {
-    const datasource = this.data.datasources?.find((d) => d.id === id);
-    if (!datasource || datasource.collaborator) return;
-    // 画布配置可能包含 Vue Proxy，发送纯数据快照，避免 DataCloneError。
-    this.utilityWorker.postMessage({
-      action: WorkerMessage.AddOrUpdateConnect,
-      datasource: JSON.parse(JSON.stringify(datasource)),
-      bindings: this.getBindings(),
-      sends: this.getIotSends(),
-      vars: this.getCommunicationVars(),
-    });
-  }
-
-  // 数据点变化后同步到通信连接。IOT 按数据点订阅需重连，其他类型原地更新数据点即可。
-  updateConnectDataPoints(id: string) {
-    const datasource = this.data.datasources?.find((d) => d.id === id);
-    if (!datasource) return;
-    if (datasource.type === 'IOT') {
-      this.startConnect(id);
-      return;
-    }
-    this.utilityWorker.postMessage({
-      action: WorkerMessage.AddOrUpdateDataPoint,
-      id,
-      dataPoints: JSON.parse(JSON.stringify(datasource.dataPoints || [])),
-    });
+    void id;
   }
 
   // 断开数据源连接。如果id为空，表示断开所有连接
   stopConnect(id?: string) {
     if (id) {
-      const datasource = this.data.datasources?.find((d) => d.id === id);
+      const datasource = this.data.datasources.find((d) => d.id === id);
       if (datasource?.collaborator) {
         this.collaborate = false;
       }
@@ -2155,10 +1917,8 @@ export class Meta2d extends HTMLElement {
     this.utilityWorker.postMessage({ action: WorkerMessage.SendData, id, dataPoints });
   }
 
-  // 添加或更新数据源根层级的数据点（嵌套分组/设备请整体修改后调用 addOrUpdateDatasource + updateConnectDataPoints），
-  // 同步到通信连接并广播给协作者。
-  addOrUpdateDataPoint(id: string, dataPoint: DataPoint, broadcast = true) {
-    const datasource = this.data.datasources?.find((d) => d.id === id);
+  addOrUpdateDataPoint(id: string, dataPoint: DataPoint) {
+    const datasource = this.data.datasources.find((d) => d.id === id);
     if (!datasource) {
       return;
     }
@@ -2172,13 +1932,10 @@ export class Meta2d extends HTMLElement {
     } else {
       datasource.dataPoints.push(dataPoint);
     }
-    this.broadcastDatasource(datasource, broadcast);
-    this.updateConnectDataPoints(id);
   }
 
-  // 删除数据源根层级的数据点，同步到通信连接并广播给协作者
-  deleteDataPoints(id: string, keys: string[], broadcast = true) {
-    const datasource = this.data.datasources?.find((d) => d.id === id);
+  deleteDataPoints(id: string, keys: string[]) {
+    const datasource = this.data.datasources.find((d) => d.id === id);
     if (!datasource || !datasource.dataPoints) {
       return;
     }
@@ -2186,63 +1943,26 @@ export class Meta2d extends HTMLElement {
     datasource.dataPoints = datasource.dataPoints.filter((d) => {
       return !keys.includes(d.key);
     });
-    this.broadcastDatasource(datasource, broadcast);
-    this.updateConnectDataPoints(id);
   }
 
   getData() {
-    // vector共享几何不参与深拷贝
-    const vectors = this.data.vectors;
-    this.data.vectors = undefined;
-    let data: Meta2dData;
-    try {
-      data = structuredClone(this.data);
-    } finally {
-      this.data.vectors = vectors;
-    }
-    delete data.vectors;
+    const data = structuredClone(this.data);
     const pens = Array.from(this.penMap.values()).sort((a, b) => a.index - b.index);
-    const referencedVectors = this.collectReferencedVectors(pens);
-    referencedVectors && (data.vectors = referencedVectors);
-    const eachRuntime = this.eachRuntime;
     for (const pen of pens) {
+
       // 克隆图元对象，避免修改 penMap 中的原始数据
       const clonedPen = structuredClone(pen);
       delete clonedPen.index;
-      // each 实例表是运行时状态，不保存；模板还原展开前的可见性
-      delete clonedPen.eachView;
-      delete clonedPen.eachHover;
-      if (eachRuntime.templateVisible.has(pen.id)) {
-        const visible = eachRuntime.templateVisible.get(pen.id);
-        visible === undefined ? delete clonedPen.visible : (clonedPen.visible = visible);
-      }
-      // 滚动容器内的图元：坐标还原到未滚动的位置
-      if (this.scrollOffsets.size) {
-        let ox = 0;
-        let oy = 0;
-        for (let p = this.penMap.get(pen.parentId); p; p = this.penMap.get(p.parentId)) {
-          const s = this.scrollOffsets.get(p.id);
-          s && ((ox += s.x), (oy += s.y));
-        }
-        if (ox || oy) {
-          translateRect(clonedPen, ox, oy);
-          clonedPen.textBox && translateRect(clonedPen.textBox, ox, oy);
-        }
-      }
       // 删除临时计算属性，不导出
       if (clonedPen.calculative) {
         delete clonedPen.calculative;
       }
-      // 滚动位置是运行时状态（给 render 画滚动条用），不保存
-      delete clonedPen.scrollOffset;
 
       // 其他清理
       // ...
 
       data.pens.push(clonedPen);
     }
-    const dynamicComponents = this.dynamicComponents.export();
-    dynamicComponents && (data.dynamicComponents = dynamicComponents);
     data.version = version;
     return data;
   }
@@ -2302,14 +2022,6 @@ export class Meta2d extends HTMLElement {
         },
       });
     }
-  }
-
-  /**
-   * 请求渲染线程清屏并全量重绘当前视口，始终跳过视口像素复用和零位移跳帧。
-   * 异步执行，返回时不代表绘制完成；使用已同步到渲染线程的数据，属性修改仍应通过 setValue 等接口提交。
-   */
-  render(): void {
-    this.renderWorker.postMessage({ action: WorkerMessage.Render });
   }
 
   setMode(mode: Mode) {
@@ -2407,17 +2119,6 @@ export class Meta2d extends HTMLElement {
       this.componentElementMap.forEach((elem, id) => {
         this.setElementStyle(elem, this.penMap.get(id));
       });
-      // each 循环容器 / 自动滚动：进入运行态先去掉编辑态预览，再生成运行态实例表并开始播放；
-      // 回到编辑态停止播放、清掉实例表，再生成编辑态预览
-      if (o.mode === Mode.Run) {
-        collapseAllEach.call(this);
-        expandAllEach.call(this);
-        startAllAutoScroll.call(this);
-      } else {
-        stopAllAutoScroll.call(this);
-        collapseAllEach.call(this);
-        previewAllEach.call(this);
-      }
     }
 
     this.calcWorker.postMessage({
@@ -2436,8 +2137,6 @@ export class Meta2d extends HTMLElement {
       action: WorkerMessage.Option,
       options: o,
     });
-    // 开关标尺区域高亮时补发当前选中区域
-    o.rule && this.syncRuleActiveRect();
 
     if (o.anchorMode & AnchorMode.Drawline) {
       this.topElement.style.cursor = `crosshair`;
@@ -2519,20 +2218,9 @@ export class Meta2d extends HTMLElement {
   }
 
   async addPens(pens: Pen[], mode?: Mode, parentId?: string) {
-    if (!pens?.length) {
-      return false;
-    }
-    // dealData 会写入 penMap；所有新增入口必须先通过校验，拒绝时不能残留图元或历史记录。
-    if (this.beforeAdd && !(await this.beforeAdd(pens))) {
-      return false;
-    }
     dealData(pens, this.penMap);
-    // GIF 初始播放状态必须在 patch 发往 calc 之前设好：
-    // calc 回传的 add 会覆盖 penMap，晚设置会让首次下载完成后读到 play 为空而不播放
-    for (const pen of pens) {
-      if (pen.type === 'gif' && pen.autoPlay) {
-        pen.play = PlayState.Playing;
-      }
+    if (!mode && this.beforeAdd && !(await this.beforeAdd(pens))) {
+      return;
     }
 
     let beforeUpdate: Pen[];
@@ -2581,26 +2269,12 @@ export class Meta2d extends HTMLElement {
       // 已建好的 Set 跟着加；还没建的，第一次查询时会从数组建出来，不用管
       this._inViewPenIdSet?.add(pen.id);
     });
-
-    // 加入 flex 容器（编辑操作）：按落点插入顺序并重新布局。新增图元直接改 penMap 中的同一对象，随 add 下发最终位置
-    let layoutUpdate: Pen[] = [];
-    if (mode && isFlexContainer(parent)) {
-      const added = new Set(pens.map((pen) => pen.id));
-      const moved = new Set(pens.filter((pen) => pen.parentId === parent.id).map((pen) => pen.id));
-      relayoutFlexContainers(this.penMap, [parent], beforeUpdate, layoutUpdate, PatchFlag.Rect, moved);
-      // 新增图元不需要 before/update；容器自身的 update 下面统一生成
-      beforeUpdate = beforeUpdate.filter((pen) => !added.has(pen.id));
-      layoutUpdate = layoutUpdate.filter((pen) => !added.has(pen.id) && pen.id !== parent.id);
-    }
-
     if (mode) {
       // 防止patch时重绘了错误的旧数据
       this.activePens = [];
 
       if (parent) {
-        update = [patchClone(parent, { children: parent.children }), ...layoutUpdate];
-        // 被布局挤动的兄弟图元上的连线也要重算
-        layoutUpdate.length && updateTransformedConnectedLines.call(this, beforeUpdate, update);
+        update = [patchClone(parent, { children: parent.children })];
       }
 
       this.pushAction({
@@ -2666,6 +2340,9 @@ export class Meta2d extends HTMLElement {
     for (const pen of pens) {
       if (pen.image) {
         if (pen.type === 'gif') {
+          if (pen.autoPlay) {
+            pen.play = PlayState.Playing;
+          }
           if (this.imageStates[pen.image]) {
             gifPens.push(patchClone(pen, { image: pen.image, play: pen.play }));
           } else {
@@ -2695,7 +2372,6 @@ export class Meta2d extends HTMLElement {
 
     // 同一图元可能因为 image 和 background 被推进去两次；loadImages 按 id 逐个处理，这里去重
     loadImages.call(this, Array.from(new Set(needLoadImages)));
-    return true;
   }
 
   async deletePens(pens: Pen[], mode?: Mode) {
@@ -2779,16 +2455,8 @@ export class Meta2d extends HTMLElement {
       }
     }
 
-    // 删除 flex 容器的子图元（编辑操作）：剩余子图元重新布局。快照并入同一次删除，撤销一并还原
-    const layoutBefore: Pen[] = [];
-    const layoutUpdate: Pen[] = [];
-    if (mode) {
-      relayoutFlexContainers(this.penMap, changedPens.values(), layoutBefore, layoutUpdate, PatchFlag.Rect);
-      layoutBefore.forEach((pen) => !beforeUpdateMap.has(pen.id) && beforeUpdateMap.set(pen.id, pen));
-    }
-
     const beforeUpdate = beforeUpdateMap.size ? Array.from(beforeUpdateMap.values()) : undefined;
-    let update = changedPens.size
+    const update = changedPens.size
       ? Array.from(changedPens.values()).map((pen) =>
           patchClone(pen, {
             children: pen.children ? [...pen.children] : undefined,
@@ -2796,20 +2464,6 @@ export class Meta2d extends HTMLElement {
           }),
         )
       : undefined;
-    if (layoutUpdate.length) {
-      update = update || [];
-      for (const pen of layoutUpdate) {
-        // changedPens 的快照生成于布局之后，坐标已是最新，只需补上几何变更标记
-        const existing = update.find((item) => item.id === pen.id);
-        if (existing) {
-          existing.patchFlag = (existing.patchFlag || 0) | PatchFlag.Rect;
-        } else {
-          update.push(pen);
-        }
-      }
-      // 被布局挤动的兄弟图元上的连线也要重算（beforeUpdate 此时必有容器快照，不为空）
-      updateTransformedConnectedLines.call(this, beforeUpdate, update);
-    }
 
     if (mode) {
       this.pushAction({
@@ -2857,15 +2511,8 @@ export class Meta2d extends HTMLElement {
     if (this.actionIndex >= -1 && this.actionIndex < this.actions.length - 1) {
       this.actions.splice(this.actionIndex + 1);
     }
-    // each 实例表不进历史：撤销 / 重做后由预览刷新重新生成
-    const record = structuredClone(action);
-    for (const pen of [...(record.add || []), ...(record.remove || []), ...(record.beforeUpdate || []), ...(record.update || [])]) {
-      delete pen.eachView;
-      delete pen.eachHover;
-    }
-    this.actions.push(record);
+    this.actions.push(structuredClone(action));
     ++this.actionIndex;
-    scheduleEachPreview.call(this);
   }
 
   /** 提交包含增删改的一个编辑事务，保留调用方已分配的 ID 和图层顺序。 */
@@ -2928,8 +2575,6 @@ export class Meta2d extends HTMLElement {
           clear: true,
         });
       }
-      this.emitter.emit('undo', { action });
-      scheduleEachPreview.call(this);
     }
   }
 
@@ -2962,27 +2607,11 @@ export class Meta2d extends HTMLElement {
           clear: true,
         });
       }
-      this.emitter.emit('redo', { action });
-      scheduleEachPreview.call(this);
     }
   }
 
   translateCanvas(x: number, y: number) {
     translateCanvas.call(this, { x, y });
-  }
-
-  /**
-   * 外部（如图层树）预览图元悬停效果，仅绘制 hover 层，不改变 this.hover 状态。
-   * 传 id 时高亮对应图元；不传时恢复为画布当前真实的 hover 状态。
-   */
-  previewHover(id?: string) {
-    if (this.options.mode !== Mode.Edit) return;
-    const pen = id ? this.penMap.get(id) : undefined;
-    this.hoverWorker.postMessage({
-      action: WorkerMessage.Hover,
-      pen: pen || this.hover,
-      boundary: pen ? getBoundary([pen], this.textBoxs) : this.hoverBoundary,
-    });
   }
 
   /**
@@ -3045,14 +2674,10 @@ export class Meta2d extends HTMLElement {
     return enabled;
   }
 
-  /**
-   * 适应视图
-   * @param fitContent true 完整显示（取小比例）；false 铺满（取大比例）；number 指定缩放比例
-   * @param padding 屏幕像素留白，同 CSS：number | string | [上, 右, 下, 左]
-   * @param origin 对齐方式：居中 / 左上角
-   */
-  fitView(fitContent: boolean | number = true, padding: Padding = 0, origin: FitViewOrigin = FitViewOrigin.Center) {
-    if (this.renderCanvas.clientWidth <= 0 || this.renderCanvas.clientHeight <= 0) {
+  fitView(fitContent: boolean | number = true, padding: number = 0, origin: FitViewOrigin = FitViewOrigin.Center) {
+    const canvasWidth = this.renderCanvas.clientWidth;
+    const canvasHeight = this.renderCanvas.clientHeight;
+    if (canvasWidth <= 0 || canvasHeight <= 0) {
       return;
     }
 
@@ -3084,33 +2709,6 @@ export class Meta2d extends HTMLElement {
       contentLogicalHeight = rect.height || (rect.ey !== undefined ? rect.ey - rect.y : 0);
     }
 
-    this.fitRect(
-      { x: contentLogicalX, y: contentLogicalY, width: contentLogicalWidth, height: contentLogicalHeight },
-      fitContent,
-      padding,
-      origin,
-    );
-  }
-
-  /**
-   * 视图对准指定的逻辑矩形（fitView / fillView 共用）
-   * @param rect 逻辑坐标矩形
-   */
-  private fitRect(rect: Rect, fitContent: boolean | number, padding: Padding, origin: FitViewOrigin) {
-    const canvasWidth = this.renderCanvas.clientWidth;
-    const canvasHeight = this.renderCanvas.clientHeight;
-    if (canvasWidth <= 0 || canvasHeight <= 0) {
-      return;
-    }
-    const [top, right, bottom, left] = formatPadding(padding).map((v) => v || 0);
-    // 扣除留白后的可用显示区域（屏幕像素）
-    const viewWidth = Math.max(canvasWidth - left - right, 1);
-    const viewHeight = Math.max(canvasHeight - top - bottom, 1);
-    const contentLogicalX = rect.x;
-    const contentLogicalY = rect.y;
-    const contentLogicalWidth = rect.width;
-    const contentLogicalHeight = rect.height;
-
     if (contentLogicalWidth <= 0 || contentLogicalHeight <= 0) {
       scaleCanvas.call(this, 1, {
         x: canvasWidth / 2,
@@ -3121,19 +2719,19 @@ export class Meta2d extends HTMLElement {
 
     let contentCenterLogicalX = contentLogicalX + contentLogicalWidth / 2;
     let contentCenterLogicalY = contentLogicalY + contentLogicalHeight / 2;
-    // 对齐锚点（相对画布的屏幕坐标）：居中时为可用区域中心，左对齐时为可用区域左上角
-    let anchorX = left + viewWidth / 2;
-    let anchorY = top + viewHeight / 2;
+    let screenCenterLogicalX = (canvasWidth / 2 - this.data.x) / this.data.scale;
+    let screenCenterLogicalY = (canvasHeight / 2 - this.data.y) / this.data.scale;
+    let scaleAnchorX = canvasWidth / 2 + this.clientRect.left;
+    let scaleAnchorY = canvasHeight / 2 + this.clientRect.top;
+
     if (origin === FitViewOrigin.Left) {
       contentCenterLogicalX = contentLogicalX;
       contentCenterLogicalY = contentLogicalY;
-      anchorX = left;
-      anchorY = top;
+      screenCenterLogicalX = (padding - this.data.x) / this.data.scale;
+      screenCenterLogicalY = (padding - this.data.y) / this.data.scale;
+      scaleAnchorX = this.clientRect.left + padding;
+      scaleAnchorY = this.clientRect.top + padding;
     }
-    const screenCenterLogicalX = (anchorX - this.data.x) / this.data.scale;
-    const screenCenterLogicalY = (anchorY - this.data.y) / this.data.scale;
-    const scaleAnchorX = anchorX + this.clientRect.left;
-    const scaleAnchorY = anchorY + this.clientRect.top;
 
     const dxLogical = screenCenterLogicalX - contentCenterLogicalX;
     const dyLogical = screenCenterLogicalY - contentCenterLogicalY;
@@ -3145,8 +2743,10 @@ export class Meta2d extends HTMLElement {
 
     let scale = fitContent;
     if (typeof fitContent === 'boolean') {
-      const scaleX = viewWidth / contentLogicalWidth;
-      const scaleY = viewHeight / contentLogicalHeight;
+      contentLogicalWidth += padding * 2;
+      contentLogicalHeight += padding * 2;
+      const scaleX = canvasWidth / contentLogicalWidth;
+      const scaleY = canvasHeight / contentLogicalHeight;
       scale = fitContent ? Math.min(scaleX, scaleY) : Math.max(scaleX, scaleY);
     }
 
@@ -3154,106 +2754,6 @@ export class Meta2d extends HTMLElement {
       x: scaleAnchorX,
       y: scaleAnchorY,
     });
-  }
-
-  /**
-   * 自适应铺满（运行态 / 预览用）。
-   *
-   * 按等比完整显示计算缩放，屏幕多出来的空间按顶层容器的 fit 设置分配：
-   * 贴左 / 贴右 / 贴上 / 贴下平移容器，同时开两侧则拉伸容器；子图元由容器递归带动，
-   * 未设置 fit 的图元不动，视图对准对称扩展后的范围，因此自然居中。
-   *
-   * 只改运行时几何：不进撤销栈、不发协作、不修改 data.width / height。
-   * 每次都以容器首次记录的原始矩形为基准计算，重复调用（窗口缩放）结果一致。
-   * 没有可用的 fit 容器、或处于编辑态时，等同 fitView()。
-   */
-  fillView() {
-    const width = this.data.width;
-    const height = this.data.height;
-    const fitPens = Array.from(this.penMap.values()).filter((pen) => pen.fit && pen.container && !pen.parentId);
-    // 编辑态改几何会被保存，只允许运行态执行
-    if (this.options.mode === Mode.Edit || !width || !height || !fitPens.length) {
-      this.resetFillView();
-      this.fitView();
-      return;
-    }
-
-    // 窗口尺寸变化后重新铺满（resizeView 只在画布尺寸变化时触发，不会与本方法互相触发）
-    if (!this.fillViewHandler) {
-      this.fillViewHandler = () => this.fillView();
-      this.on('resizeView', this.fillViewHandler);
-    }
-
-    const viewWidth = this.renderCanvas.clientWidth;
-    const viewHeight = this.renderCanvas.clientHeight;
-    if (viewWidth <= 0 || viewHeight <= 0) {
-      return;
-    }
-
-    // 等比完整显示的缩放比例；取较小值，所以 dx、dy 只有一个大于 0，容器只会被分开不会重叠
-    const scale = Math.min(viewWidth / width, viewHeight / height);
-    const extWidth = viewWidth / scale;
-    const extHeight = viewHeight / scale;
-    const dx = extWidth - width;
-    const dy = extHeight - height;
-
-    if (!this.fillOrigins) {
-      this.fillOrigins = new Map();
-    }
-    const beforeUpdate: Pen[] = [];
-    const update: Pen[] = [];
-    for (const pen of fitPens) {
-      let origin = this.fillOrigins.get(pen.id);
-      if (!origin) {
-        origin = { x: pen.x, y: pen.y, width: pen.width, height: pen.height };
-        this.fillOrigins.set(pen.id, origin);
-      }
-      const fit = pen.fit;
-      const [x, w] = fitAxis(origin.x, origin.width, dx, extWidth, fit.left, fit.right, fit.leftOffset, fit.rightOffset);
-      const [y, h] = fitAxis(origin.y, origin.height, dy, extHeight, fit.top, fit.bottom, fit.topOffset, fit.bottomOffset);
-
-      const sameSize = Math.abs(w - pen.width) < 0.01 && Math.abs(h - pen.height) < 0.01;
-      if (sameSize) {
-        if (Math.abs(x - pen.x) < 0.01 && Math.abs(y - pen.y) < 0.01) {
-          continue;
-        }
-        translatePen(this.penMap, pen, x - pen.x, y - pen.y, beforeUpdate, update, PatchFlag.Rect);
-      } else {
-        // 尺寸变化：非 flex 容器的子图元随容器等比缩放；flex 容器的子图元保持尺寸，下面重新布局
-        const current = { x: pen.x, y: pen.y, width: pen.width, height: pen.height };
-        resizePen(this.penMap, { x, y, width: w, height: h }, current, pen, beforeUpdate, update, PatchFlag.Rect);
-      }
-    }
-
-    if (update.length) {
-      // 被拉伸的 flex 容器（含嵌套在内的）重新排布子图元，避免被拉变形
-      const flexContainers: Pen[] = update.map((pen) => this.penMap.get(pen.id)).filter(isFlexContainer);
-      relayoutFlexContainers(this.penMap, flexContainers, beforeUpdate, update, PatchFlag.Rect);
-      // 连线一端在容器内、另一端在容器外时，端点跟随移动
-      updateTransformedConnectedLines.call(this, beforeUpdate, update);
-      this.patch(undefined, undefined, beforeUpdate, update);
-    }
-
-    // 视图对准对称扩展后的范围，背景同步铺满该范围
-    const extRect = { x: -dx / 2, y: -dy / 2, width: extWidth, height: extHeight };
-    this.fitRect(extRect, true, 0, FitViewOrigin.Center);
-    this.utilityWorker.postMessage({
-      action: WorkerMessage.Option,
-      data: { fillRect: extRect },
-    });
-  }
-
-  /** 清除 fillView 的运行时状态（打开新图纸、退回 fitView 时调用） */
-  private resetFillView() {
-    this.fillOrigins = undefined;
-    if (this.fillViewHandler) {
-      this.off('resizeView', this.fillViewHandler);
-      this.fillViewHandler = undefined;
-      this.utilityWorker?.postMessage({
-        action: WorkerMessage.Option,
-        data: { fillRect: undefined },
-      });
-    }
   }
 
   scale(scale: number, center?: Point) {
@@ -3273,13 +2773,7 @@ export class Meta2d extends HTMLElement {
    *   - queued.partial：update 里不改几何的条目只带改动的键（见 valsToPens 的 partial），calc 按键合并；
    *   - 回声不带 update（主线程这份就是最新的，见 queuedUpdates），render 画完回 PatchRendered（背压）。
    */
-  patch(
-    add: Pen[],
-    remove?: Pen[],
-    beforeUpdate?: Pen[],
-    update?: Pen[],
-    queued?: { partial?: boolean; fromData?: boolean },
-  ) {
+  patch(add: Pen[], remove?: Pen[], beforeUpdate?: Pen[], update?: Pen[], queued?: { partial?: boolean }) {
     const replacing = new Set(remove?.map((pen) => pen.id));
     if (add) {
       for (const pen of add) {
@@ -3352,7 +2846,7 @@ export class Meta2d extends HTMLElement {
         });
       }
     }
-    this.emitter.emit('patch', { add, remove, beforeUpdate, update, fromData: !!queued?.fromData });
+    this.emitter.emit('patch', { add, remove, beforeUpdate, update });
     return seq;
   }
 
@@ -3367,11 +2861,9 @@ export class Meta2d extends HTMLElement {
     }
 
     const preventEvent = options?.preventEvent === true;
-    const fromData = options?.fromData === true;
     const patchVals = (val as IValue[]).map((item) => ({
       ...item,
       __preventEvent: preventEvent,
-      __fromData: fromData,
     }));
 
     // 可批量显示变化。可优化逻辑造成的覆盖更新时的显示性能
@@ -3383,35 +2875,7 @@ export class Meta2d extends HTMLElement {
 
     const beforeUpdate: Pen[] = [];
     const update: Pen[] = [];
-    // 只有编辑操作（options.mode）才执行 flex 布局；运行态的 setValue 保持原有行为
-    const flexLayout = !!options.mode;
-    if (flexLayout) {
-      // flex 容器不支持旋转（与鼠标旋转的限制一致）：布局按未旋转矩形计算，旋转会让子图元错位。
-      // patchVals 是浅拷贝，直接删除不影响调用方传入的对象
-      for (const val of patchVals as IValue[]) {
-        if (val.rotate !== undefined && val.id && isFlexContainer(this.penMap.get(val.id))) {
-          delete val.rotate;
-        }
-      }
-    }
-    this.valsToPens(patchVals, beforeUpdate, update, undefined, flexLayout);
-
-    if (flexLayout) {
-      // 修改了 flex 容器自身，或其子图元的几何 / 可见性 / 布局配置 ⇒ 重新布局该容器
-      const containers: Pen[] = [];
-      for (const item of update) {
-        const pen = this.penMap.get(item.id);
-        if (!pen?.__val || !FlexRelayoutKeys.some((key) => key in pen.__val)) {
-          continue;
-        }
-        containers.push(pen);
-        pen.parentId && containers.push(this.penMap.get(pen.parentId));
-      }
-      // 被布局挤动的兄弟图元上的连线也要重算，并入同一次撤销
-      if (relayoutFlexContainers(this.penMap, containers, beforeUpdate, update, PatchFlag.Rect)) {
-        updateTransformedConnectedLines.call(this, beforeUpdate, update);
-      }
-    }
+    this.valsToPens(patchVals, beforeUpdate, update);
 
     if (!beforeUpdate.length) {
       return;
@@ -3438,61 +2902,6 @@ export class Meta2d extends HTMLElement {
     } else if (this.record || options?.record) {
       this.pushAction({ beforeUpdate, update });
     }
-  }
-
-  // ---------------- 滚动容器（scroll / each） ----------------
-  // 逻辑在 models/container/scroll.ts，这里只保留状态和对外方法。
-  // scrollOffsets：每个容器已滚动的距离，保存时据此把子孙坐标还原到未滚动的位置。不保存、不进历史
-  scrollOffsets = new Map<string, { x: number; y: number }>();
-  scrollRuntime = new ScrollRuntime();
-  // 运行态拖动滚动：按下时的容器和上一次鼠标位置（屏幕像素）；moved 为 true 时松手不触发点击
-  scrollDrag?: { id: string; x: number; y: number; moved: boolean };
-  scrollDragMoved = false;
-  // 上一次滚轮滚动的容器 id：滚动会改子图元几何，hover 被清空后异步重新拾取，这段空档里滚轮沿用它（见 handleWheel）
-  wheelScrollId?: string;
-
-  /** 图元自身或最近的祖先滚动容器 */
-  findScrollContainer(pen?: Pen): Pen | undefined {
-    return findScrollContainer.call(this, pen);
-  }
-
-  /** 可滚动范围：按子图元未滚动时的外接矩形与容器视口比较 */
-  getScrollRange(pen: Pen) {
-    return getScrollRange.call(this, pen);
-  }
-
-  /**
-   * 滚动容器滚动到指定位置（相对未滚动时的距离，像素），超出范围自动截断。
-   * 不叫 scrollTo：Meta2d 继承 HTMLElement，不能覆盖 DOM 自带的 scrollTo / scrollBy
-   * @returns 是否发生了滚动
-   */
-  scrollPenTo(target: string | Pen, x?: number, y?: number): boolean {
-    return scrollPenTo.call(this, target, x, y);
-  }
-
-  /** 滚动容器在当前位置上滚动一段距离（顺带暂停自动滚动） */
-  scrollPenBy(target: string | Pen, dx: number, dy: number): boolean {
-    return scrollPenBy.call(this, target, dx, dy);
-  }
-
-  /** 开始自动滚动（仅运行态、配置了 scroll.autoplay.enable 时） */
-  startAutoScroll(target: string | Pen) {
-    startAutoScroll.call(this, target);
-  }
-
-  /** 停止自动滚动（保留当前滚动位置） */
-  stopAutoScroll(id: string) {
-    stopAutoScroll.call(this, id);
-  }
-
-  /** 暂停自动滚动 resumeDelay 毫秒 */
-  pauseAutoScroll(id: string) {
-    pauseAutoScroll.call(this, id);
-  }
-
-  /** 按当前数据重新生成 each 容器的实例表（逻辑在 models/container/each.ts） */
-  renderEach(each: Pen, preview = false, triggers = true) {
-    renderEach.call(this, each, preview, triggers);
   }
 
   /** 收到 render 的 PatchRendered（见 meta2d-message.onPatchRendered） */
@@ -3560,8 +2969,6 @@ export class Meta2d extends HTMLElement {
 
     let vals = this.patchQueue.slice();
     this.patchQueue.length = 0;
-    // 整批都来自数据推送才算数据更新；混入了编辑修改则按普通修改处理
-    const fromData = vals.every((item) => item.__fromData === true);
     // 先合并数据；同一目标只要有一次未明确阻止事件，最终就允许触发事件。
     const map: Record<string, IValue> = {};
     vals.forEach((item) => {
@@ -3584,15 +2991,15 @@ export class Meta2d extends HTMLElement {
     this.valsToPens(vals, beforePens, updatePens, partial);
     // 两种格式的条目分两条 Patch 发：calc 按消息上的 partial 标记决定怎么合并
     if (partial.update.length) {
-      this.patch(undefined, undefined, partial.beforeUpdate, partial.update, { partial: true, fromData });
+      this.patch(undefined, undefined, partial.beforeUpdate, partial.update, { partial: true });
     }
     if (updatePens.length) {
-      this.patch(undefined, undefined, beforePens, updatePens, { fromData });
+      this.patch(undefined, undefined, beforePens, updatePens, {});
     }
     this.updateActiveBoundary([...partial.update, ...updatePens]);
   }
 
-  updateActiveBoundary(update: Pen[]) {
+  private updateActiveBoundary(update: Pen[]) {
     if (this.options.mode !== Mode.Edit || !this.activePens?.length) {
       return;
     }
@@ -3628,15 +3035,12 @@ export class Meta2d extends HTMLElement {
     beforePens: Pen[],
     updatePens: Pen[],
     partial?: { beforeUpdate: Pen[]; update: Pen[] },
-    flexLayout?: boolean, // 为 true 时 flex 容器的几何变化不按比例传播给子图元（由调用方重新布局）
   ) {
     let oldPenMap: Map<Pen, IValue> = new Map();
     const preventEventByPen = new Map<Pen, boolean>();
     for (const val of vals) {
       const currentPreventEvent = val.__preventEvent === true;
       delete val.__preventEvent;
-      // 内部标记，不能写进图元
-      delete val.__fromData;
       if (val.tag && !val.id) {
         // 通过tag批量更新
         for (const [, p] of this.penMap) {
@@ -3666,9 +3070,6 @@ export class Meta2d extends HTMLElement {
     if (!oldPenMap.size) {
       return;
     }
-
-    // each 循环容器：运行态按 updateMode 合并 data、重新生成实例表；编辑态刷新预览
-    prepareEachValues.call(this, oldPenMap);
 
     // setValue 修改组合图元的 flipX/flipY 时，组合节点本身不会绘制，必须把
     // 镜像变换递归应用到全部子孙。这里先完成几何变换并记录完整补丁，再让
@@ -3726,115 +3127,6 @@ export class Meta2d extends HTMLElement {
       }
     }
 
-    // 先把组合几何和样式变化展开成子图元的值，再统一生成补丁，保证即时、队列和撤销路径一致。
-    // 按父到子的顺序传播；同一批显式指定的子图元属性优先，避免重复缩放或覆盖独立配置。
-    const rectKeys = ['x', 'y', 'width', 'height'] as const;
-    // 容器（带 container）自身会绘制，样式只属于它自己，不下发给子图元；组合（不绘制）下发样式。
-    // visible 一律不下发：子图元保留自身显隐，父级隐藏时由渲染/拾取/DOM 沿父级链判断有效可见性
-    const isPropagatedStyle = (pen: Pen, key: string) =>
-      key !== 'visible' && GroupStylePropSet.has(key) && !pen.container;
-    const groupUpdates = Array.from(oldPenMap.keys()).filter(
-      (pen) => {
-        const value = oldPenMap.get(pen);
-        return (
-          pen.children?.length &&
-          value &&
-          ([...rectKeys, 'rotate'].some((key) => value[key] !== undefined) ||
-            Object.keys(value).some((key) => isPropagatedStyle(pen, key) && value[key] !== undefined))
-        );
-      },
-    );
-    for (const pen of getAllPens(this.penMap, outermostPens(this.penMap, groupUpdates))) {
-      const val = oldPenMap.get(pen);
-      const angle = val?.rotate !== undefined ? val.rotate - (pen.rotate || 0) : 0;
-      if (!pen.children?.length || !val) {
-        continue;
-      }
-      const hasGeometryUpdate =
-        !(flexLayout && isFlexContainer(pen)) &&
-        (!!angle || rectKeys.some((key) => val[key] !== undefined && val[key] !== pen[key]));
-      const styleKeys = Object.keys(val).filter((key) => isPropagatedStyle(pen, key) && val[key] !== undefined);
-      if (!hasGeometryUpdate && !styleKeys.length) continue;
-
-      const newRect: Rect = {
-        x: val.x ?? pen.x,
-        y: val.y ?? pen.y,
-        width: val.width ?? pen.width,
-        height: val.height ?? pen.height,
-      };
-      for (const id of pen.children) {
-        const child = this.penMap.get(id);
-        if (!child) continue;
-        const childValue: IValue = { id: child.id };
-        if (hasGeometryUpdate && !angle && !pen.disableResizeChildren && isClipContainer(pen)) {
-          // 滚动容器：子图元保持自身尺寸，只跟着视口左上角平移；容器比内容小时由滚动查看
-          const c = pen.container;
-          childValue.x = child.x + newRect.x + newRect.width * c.x - pen.x - pen.width * c.x;
-          childValue.y = child.y + newRect.y + newRect.height * c.y - pen.y - pen.height * c.y;
-        } else if (hasGeometryUpdate && !(pen.disableResizeChildren && !angle)) {
-          // disableResizeChildren：调整容器大小时子图元保持不变（普通容器不缩放、滚动容器不平移）
-          const start = { x: child.x, y: child.y };
-          const end = { x: child.x + child.width, y: child.y + child.height };
-          // 复用锚点的矩形映射；原组合宽或高为零时只平移该轴，避免产生无穷值。
-          resizeAnchor(start, pen, newRect);
-          resizeAnchor(end, pen, newRect);
-          childValue.x = start.x;
-          childValue.y = start.y;
-          childValue.width = end.x - start.x;
-          childValue.height = end.y - start.y;
-          if (angle) {
-            // 只旋转当前层的副本，下一层由外部循环继续传播，避免多层组合重复旋转。
-            const rotated = patchClone(child);
-            Object.assign(rotated, childValue);
-            rotated.rotate = child.rotate || 0;
-            rotated.pivot = child.pivot ? { ...child.pivot } : {
-              x: child.x + child.width / 2,
-              y: child.y + child.height / 2,
-            };
-            resizeAnchor(rotated.pivot, pen, newRect);
-            rotated.anchors?.forEach((anchor) => resizeAnchor(anchor, child, rotated));
-            const pivot = pen.pivot ? { ...pen.pivot } : {
-              x: pen.x + pen.width / 2,
-              y: pen.y + pen.height / 2,
-            };
-            resizeAnchor(pivot, pen, newRect);
-            rotatePen(this.penMap, rotated, angle, val.pivot || pivot);
-            if (rotated.category === PenCategory.Line) {
-              calcLineRect(rotated);
-              childValue.anchors = rotated.anchors;
-              childValue.width = rotated.width;
-              childValue.height = rotated.height;
-            } else {
-              childValue.rotate = rotated.rotate;
-            }
-            childValue.x = rotated.x;
-            childValue.y = rotated.y;
-            childValue.pivot = rotated.pivot;
-          }
-        }
-        for (const key of styleKeys) {
-          childValue[key] = val[key];
-        }
-        oldPenMap.set(child, {
-          ...childValue,
-          ...oldPenMap.get(child),
-        });
-        if (!preventEventByPen.has(child)) {
-          preventEventByPen.set(child, preventEventByPen.get(pen) === true);
-        }
-      }
-    }
-
-    // 自适应文字修改字号后，图元尺寸（即背景范围）跟随文字重算；同时显式设置了位置或尺寸时以设置值为准
-    for (const [pen, val] of oldPenMap) {
-      if (val.fontSize === undefined || pen.type !== 'text' || !pen.textAutoSize || rectKeys.some((key) => val[key] !== undefined)) {
-        continue;
-      }
-      const rect = this.calcTextAutoSizeAfterInput({ ...pen, fontSize: val.fontSize }, val.text ?? pen.text);
-      // 按 tag 批量更新时多个图元共用同一个 val，必须复制后再写入各自的尺寸
-      rect && oldPenMap.set(pen, { ...val, ...rect });
-    }
-
     // 按图层排序
     const oldPens = Array.from(oldPenMap.keys());
 
@@ -3845,7 +3137,6 @@ export class Meta2d extends HTMLElement {
     // activePens 的 id → 下标。原来是在下面的循环里对每个 pen 做一次
     // activePens 线性扫描，2000 个 val × 2000 个选中图元 = 4e6 次比较。
     const activeIndexById = new Map<string, number>();
-    const rectUpdatedNodes: Pen[] = [];
     if (this.activePens) {
       for (let i = 0; i < this.activePens.length; i++) {
         activeIndexById.set(this.activePens[i].id, i);
@@ -3886,7 +3177,6 @@ export class Meta2d extends HTMLElement {
         : geometry
           ? definedGeometry(pen, patchFlag)
           : ({ id: pen.id, type: pen.type, index: pen.index, patchFlag } as Pen);
-      const oldRect = { x: pen.x, y: pen.y, width: pen.width, height: pen.height };
       pen.__val = val;
       let style: boolean;
       let interactive: InteractiveType;
@@ -3924,24 +3214,10 @@ export class Meta2d extends HTMLElement {
         pen.pathVals[k] = val[k];
       }
 
-      const rectChanged = geometry && rectKeys.some((key) => val[key] !== undefined);
-      if (rectChanged) {
-        const newRect = { x: pen.x, y: pen.y, width: pen.width, height: pen.height };
-        if (!Array.isArray(val.anchors)) {
-          pen.anchors?.forEach((anchor) => resizeAnchor(anchor, oldRect, newRect));
-        }
-        if (pen.pivot && val.pivot === undefined) {
-          resizeAnchor(pen.pivot, oldRect, newRect);
-        }
-      }
-      if ((rectChanged || val.rotate !== undefined) && pen.connectedLines?.length) {
-        rectUpdatedNodes.push(pen);
-      }
-
       if (
         geometry &&
         pen.category === PenCategory.Line &&
-        (rectChanged || Array.isArray(val?.anchors)) &&
+        Array.isArray(val?.anchors) &&
         pen.anchors?.length >= 2
       ) {
         calcLineRect(pen);
@@ -4018,39 +3294,6 @@ export class Meta2d extends HTMLElement {
         updatePens.push(structuredClone(pen));
       }
     }
-
-    if (rectUpdatedNodes.length) {
-      const lineIds = new Set(rectUpdatedNodes.flatMap((pen) => pen.connectedLines!.map((item) => item.penId)));
-      const lines = Array.from(lineIds)
-        .map((id) => this.penMap.get(id))
-        .filter((line): line is Pen => !!line && line.category === PenCategory.Line);
-      if (lines.length) {
-        const nodeMap = new Map<string, Pen>();
-        for (const line of lines) {
-          for (const anchor of line.anchors || []) {
-            const node = anchor.connectedPen ? this.penMap.get(anchor.connectedPen) : undefined;
-            if (node) nodeMap.set(node.id, node);
-          }
-        }
-        const beforeLineMap = new Map(lines.map((line) => [line.id, patchClone(line, { patchFlag: PatchFlag.Rect })]));
-        updateConnectedLines(lines, Array.from(nodeMap.values()));
-        for (const line of lines) {
-          if (!beforePens.some((pen) => pen.id === line.id) && !partial?.beforeUpdate.some((pen) => pen.id === line.id)) {
-            beforePens.push(beforeLineMap.get(line.id)!);
-          }
-          const updatedLine = patchClone(line, { patchFlag: PatchFlag.Rect });
-          const updateIndex = updatePens.findIndex((pen) => pen.id === line.id);
-          const partialIndex = partial?.update.findIndex((pen) => pen.id === line.id) ?? -1;
-          if (updateIndex >= 0) {
-            updatePens[updateIndex] = updatedLine;
-          } else if (partialIndex >= 0) {
-            Object.assign(partial!.update[partialIndex], updatedLine);
-          } else {
-            updatePens.push(updatedLine);
-          }
-        }
-      }
-    }
   }
 
   toLogicalMouse(e: MouseEvent) {
@@ -4062,11 +3305,6 @@ export class Meta2d extends HTMLElement {
       altKey: e.altKey,
       button: e.button,
     };
-  }
-
-  /** flex 容器的子图元：位置由布局决定，对齐 / 分布工具应跳过 */
-  private isFlexChild(pen: Pen) {
-    return !!pen.parentId && isFlexContainer(this.penMap.get(pen.parentId));
   }
 
   alignPensToPage(alignType: AlignType, whole: boolean = true) {
@@ -4087,10 +3325,6 @@ export class Meta2d extends HTMLElement {
       const noAlignPens: Pen[] = [];
 
       for (const pen of this.activePens) {
-        if (this.isFlexChild(pen)) {
-          noAlignPens.push(patchClone(pen, { container: pen.container, textBox: pen.textBox }));
-          continue;
-        }
         const penBoundary = getBoundary([pen], this.textBoxs);
         const penRect = penBoundary.box || penBoundary;
         let offsetX = 0;
@@ -4124,7 +3358,7 @@ export class Meta2d extends HTMLElement {
           continue;
         }
 
-        translatePen(this.penMap, pen, offsetX, offsetY, beforeUpdate, update, PatchFlag.Rect);
+        translatePen(this.penMap, pen, offsetX, offsetY, beforeUpdate, update);
       }
 
       if (!update.length) {
@@ -4196,10 +3430,6 @@ export class Meta2d extends HTMLElement {
     }
     const noAlignPens: Pen[] = []; // 不需要对齐的图元
     for (const pen of this.activePens) {
-      if (this.isFlexChild(pen)) {
-        noAlignPens.push(patchClone(pen, { container: pen.container, textBox: pen.textBox }));
-        continue;
-      }
       const penBoundary = getBoundary([pen], this.textBoxs);
       const penRect = penBoundary.box || penBoundary;
       let offsetX = 0;
@@ -4232,7 +3462,7 @@ export class Meta2d extends HTMLElement {
         noAlignPens.push(patchClone(pen, { container: pen.container, textBox: pen.textBox }));
         continue;
       }
-      translatePen(this.penMap, pen, offsetX, offsetY, beforeUpdate, update, PatchFlag.Rect);
+      translatePen(this.penMap, pen, offsetX, offsetY, beforeUpdate, update);
     }
 
     const beforeBoundary = structuredClone(this.activeBoundary);
@@ -4266,12 +3496,7 @@ export class Meta2d extends HTMLElement {
     const referenceRect: Rect = this.activeBoundary.box || this.activeBoundary;
     const penInfos: Array<{ pen: Pen; position: number; size: number }> = [];
     let totalSize = 0;
-    // flex 子图元不参与分布：位置由布局决定，也不计入间距计算
-    const distributable = this.activePens.filter((pen) => !this.isFlexChild(pen));
-    if (distributable.length < 2) {
-      return;
-    }
-    for (const pen of distributable) {
+    for (const pen of this.activePens) {
       const penBoundary = getBoundary([pen], this.textBoxs);
       const penRect = penBoundary.box || penBoundary;
 
@@ -4307,7 +3532,7 @@ export class Meta2d extends HTMLElement {
 
       const offsetX = direction === AlignType.HorizontalDistribute ? offset : 0;
       const offsetY = direction === AlignType.VerticalDistribute ? offset : 0;
-      translatePen(this.penMap, pen, offsetX, offsetY, beforeUpdate, update, PatchFlag.Rect);
+      translatePen(this.penMap, pen, offsetX, offsetY, beforeUpdate, update);
     }
 
     if (update.length === 0) {
@@ -4457,133 +3682,6 @@ export class Meta2d extends HTMLElement {
     const plan = planNormalizeLayers(this.penMap);
     this.applyIndexPlan(plan);
     return { changed: plan.size };
-  }
-
-  /**
-   * C + 框选创建基础容器（矩形节点，边框和背景透明）：
-   * - 完全在框选区域内的顶层图元自动加入容器，容器取这些图元的整数最小外接矩形；
-   * - 框选内没有图元时，选区至少一边 > 300 且另一边 > 20 才创建选区大小的空容器，否则废弃。
-   */
-  createContainerFromSelection(e: { x: number; y: number }) {
-    const start = this.mousedown;
-    if (!start) {
-      return;
-    }
-    const left = Math.min(start.x, e.x);
-    const top = Math.min(start.y, e.y);
-    const right = Math.max(start.x, e.x);
-    const bottom = Math.max(start.y, e.y);
-
-    // 只收顶层图元，过滤逻辑与普通框选一致
-    const targets: Pen[] = [];
-    for (const pen of this.penMap.values()) {
-      if (pen.parentId || pen.locked || pen.visible === false || isTinyPen(pen) || this.getPenOccupier(pen)) {
-        continue;
-      }
-      const ex = pen.ex ?? pen.x + pen.width;
-      const ey = pen.ey ?? pen.y + pen.height;
-      if (pen.x >= left && ex <= right && pen.y >= top && ey <= bottom) {
-        targets.push(pen);
-      }
-    }
-
-    let rect: Rect;
-    if (targets.length) {
-      // 容器为所有子图元所占区域的最小外接矩形，向外取整保证完全覆盖
-      let minX = Infinity;
-      let minY = Infinity;
-      let maxX = -Infinity;
-      let maxY = -Infinity;
-      for (const pen of targets) {
-        minX = Math.min(minX, pen.x);
-        minY = Math.min(minY, pen.y);
-        maxX = Math.max(maxX, pen.ex ?? pen.x + pen.width);
-        maxY = Math.max(maxY, pen.ey ?? pen.y + pen.height);
-      }
-      const x = Math.floor(minX);
-      const y = Math.floor(minY);
-      rect = { x, y, width: Math.ceil(maxX) - x, height: Math.ceil(maxY) - y };
-    } else {
-      // 空选集：选区太小时视为误操作，不创建
-      const width = right - left;
-      const height = bottom - top;
-      if (!((width > 300 && height > 20) || (height > 300 && width > 20))) {
-        return;
-      }
-      const x = Math.floor(left);
-      const y = Math.floor(top);
-      rect = { x, y, width: Math.ceil(right) - x, height: Math.ceil(bottom) - y };
-    }
-
-    const beforeBoundary = structuredClone(this.activeBoundary);
-    const beforeUpdate: Pen[] = [];
-    const update: Pen[] = [];
-    const containerId = s8();
-    const childIds = targets.map((pen) => pen.id);
-    const containerPen: Pen = {
-      id: containerId,
-      name: 'Container',
-      type: 'rectangle',
-      category: PenCategory.Node,
-      rotate: 0,
-      x: rect.x,
-      y: rect.y,
-      width: rect.width,
-      height: rect.height,
-      ex: rect.x + rect.width,
-      ey: rect.y + rect.height,
-      pivot: {
-        x: rect.x + rect.width / 2,
-        y: rect.y + rect.height / 2,
-      },
-      children: childIds,
-      container: { x: 0, y: 0, width: 1, height: 1 },
-      color: 'transparent', // 边框透明
-      background: 'transparent', // 背景透明
-      disableResizeChildren: true, // 调整容器大小时子图元大小不变化
-    };
-
-    if (targets.length) {
-      const plan = planGroup(this.penMap, containerPen, targets);
-      containerPen.index = plan.get(containerId);
-      const memberIds = new Set(childIds);
-      for (const [id, index] of plan) {
-        const pen = this.penMap.get(id);
-        if (!pen) {
-          continue;
-        }
-        beforeUpdate.push(patchClone(pen, { parentId: pen.parentId, index: pen.index, patchFlag: PatchFlag.Index }));
-        pen.index = index;
-        memberIds.has(id) && (pen.parentId = containerId);
-        update.push(patchClone(pen, { parentId: pen.parentId, index, patchFlag: PatchFlag.Index }));
-      }
-    } else {
-      // 空容器放到所有图元的最上层
-      let maxIndex = -1;
-      for (const pen of this.penMap.values()) {
-        maxIndex = Math.max(maxIndex, pen.index ?? 0);
-      }
-      containerPen.index = maxIndex + 1;
-    }
-
-    const boundary = getBoundary([containerPen], this.textBoxs);
-    this.patch([containerPen], undefined, beforeUpdate, update);
-    this.pushAction({
-      add: [structuredClone(containerPen)],
-      beforeUpdate,
-      update,
-      beforeBoundary,
-      boundary,
-    });
-
-    if (this.collaborate) {
-      this.utilityWorker.postMessage({
-        action: WorkerMessage.Patch,
-        patch: { add: [containerPen], beforeUpdate, update },
-      });
-    }
-
-    this.active([containerPen], boundary);
   }
 
   group(pens?: Pen[], showChild?: number) {
@@ -4760,44 +3858,12 @@ export class Meta2d extends HTMLElement {
     return [groupPen, ...componentPens];
   }
 
-  /**
-   * 多人协作编辑时，返回正在占用该图元的其他成员；未被占用返回 undefined。
-   * 占用规则：成员最近修改过的图元在空闲超时内被占用；图元本身、其祖先或后代被占用都算占用。
-   */
-  getPenOccupier(pen: Pen): CollaboratePointer | undefined {
-    if (!pen?.id || !this.collaborate || this.options.mode !== Mode.Edit || !this.collaboratePointers.size) {
-      return;
-    }
-    const now = Date.now();
-    for (const pointer of this.collaboratePointers.values()) {
-      if (now - pointer.time >= collaborateIdleHideTime) {
-        continue;
-      }
-      // 被占用图元是 pen 本身或 pen 的后代：沿被占用图元的祖先链向上查找
-      let id: string | undefined = pointer.id;
-      while (id) {
-        if (id === pen.id) {
-          return pointer;
-        }
-        id = this.penMap.get(id)?.parentId;
-      }
-      // pen 的祖先被占用：沿 pen 的祖先链向上查找
-      let parentId = this.penMap.get(pen.id)?.parentId;
-      while (parentId) {
-        if (parentId === pointer.id) {
-          return pointer;
-        }
-        parentId = this.penMap.get(parentId)?.parentId;
-      }
-    }
-  }
-
   active(pens?: Pen[], activeBoundary?: Rect) {
     if (!pens?.length && !this.activePens?.length) {
       return;
     }
 
-    pens = pens?.filter((pen) => !pen.locked && isEffectiveVisible(pen, this.penMap) && !this.getPenOccupier(pen));
+    pens = pens?.filter((pen) => !pen.locked && pen.visible !== false);
 
     if (pens) {
       if (pens.length === 1) {
@@ -4966,23 +4032,8 @@ export class Meta2d extends HTMLElement {
     this.calcWorker.postMessage({
       action: WorkerMessage.Active,
     });
-    this.syncRuleActiveRect();
 
     this.emitter.emit('active', this.activePens);
-  }
-
-  /**
-   * 把选中区域同步给标尺（utility worker），用于标尺区域高亮。
-   * 只有开启区域高亮且区域发生变化时才发送消息。
-   */
-  syncRuleActiveRect() {
-    const rule = this.options.rule;
-    const b = this.activePens.length ? this.activeBoundary : undefined;
-    const activeRect = rule?.enable && rule.areaEnable && b ? { x: b.x, y: b.y, width: b.width, height: b.height } : undefined;
-    const key = activeRect ? `${activeRect.x},${activeRect.y},${activeRect.width},${activeRect.height}` : '';
-    if (key === this.ruleActiveRectKey) return;
-    this.ruleActiveRectKey = key;
-    this.utilityWorker.postMessage({ action: WorkerMessage.RenderGuidelines, activeRect });
   }
 
   /**
@@ -5058,26 +4109,12 @@ export class Meta2d extends HTMLElement {
     e.preventDefault();
     // e.stopPropagation();
 
-    let fn = this.keydownFns[e.key];
-    // macOS 按住 ⌥ 或使用中文输入法时，[ ] 的 e.key 会变成其他字符，这里按物理键位兜底
-    if (!fn && (e.ctrlKey || e.metaKey) && !e.shiftKey) {
-      if (e.code === 'BracketLeft') {
-        fn = this.keydownFns['['];
-      } else if (e.code === 'BracketRight') {
-        fn = this.keydownFns[']'];
-      }
-    }
-    fn && fn.call(this, e);
+    this.keydownFns[e.key] && this.keydownFns[e.key].call(this, e);
   };
 
   private onKeyUp = (e: KeyboardEvent) => {
     e.preventDefault();
     e.stopPropagation();
-
-    // 松开 C：取消未完成的框选创建容器
-    if (releaseContainerSelectKey.call(this, e)) {
-      return;
-    }
 
     // 放大镜采用按键切换模式，松开 Z 时继续保持当前状态。
     if (this.interactionStateMachine.state === InteractionMode.CanvasMagnifier) {
@@ -5136,8 +4173,7 @@ export class Meta2d extends HTMLElement {
     // 隐藏文字
     this.calcWorker.postMessage({
       action: WorkerMessage.CalcPenBoundary,
-      // 重绘正在输入的图元；选中的可能是连线，水平/垂直时其包围盒盖不住子文字，会留下残影
-      pens: [pen],
+      pens: this.activePens,
       render: true,
       inputtingPen: pen.id,
     });
@@ -5286,13 +4322,7 @@ export class Meta2d extends HTMLElement {
     }
 
     // 输入内容超出输入框后，鼠标滚轮用于在框内滚动查看，不能冒泡到画布触发缩放/平移。
-    this.inputElement.onwheel = (e: WheelEvent) => {
-      e.stopPropagation();
-      // 阻止 Ctrl + 滚轮触发浏览器页面缩放
-      if (e.ctrlKey) {
-        e.preventDefault();
-      }
-    };
+    this.inputElement.onwheel = (e: WheelEvent) => e.stopPropagation();
     if (!getTextLayoutWidth(pen) || pen.textWrap === TextWrap.Line) {
       this.inputElement.style.whiteSpace = 'pre';
     } else if (pen.textWrap === TextWrap.Nowrap) {
@@ -5590,14 +4620,7 @@ export class Meta2d extends HTMLElement {
       return;
     }
         // 由 setViewPosition 对每个 HTML 图元逐个调用，必须是 O(1) 判定
-    // val 可能是比 penMap 更新的补丁，自身 visible 以 val 为准；祖先显隐沿父级链判断（层级有限，开销可忽略）
-    const parentId = val.parentId ?? this.penMap.get(val.id)?.parentId;
-    const parent = parentId ? this.penMap.get(parentId) : undefined;
-    if (
-      (!this.inViewPenIdSet?.has(val.id) && !this.reusedPenIds.has(val.id)) ||
-      val.visible === false ||
-      (parent && !isEffectiveVisible(parent, this.penMap))
-    ) {
+    if (!this.inViewPenIdSet?.has(val.id) || val.visible === false) {
       elem.style.visibility = 'hidden';
       return;
     }
@@ -5632,7 +4655,7 @@ export class Meta2d extends HTMLElement {
     if (val.locked || this.options.mode === Mode.Run) {
       elem.style.userSelect = 'initial';
       elem.style.pointerEvents = 'initial';
-      if (val.name === 'gif' || val.interactive & InteractiveType.IgnoreEvent) {
+      if (val.name === 'gif') {
         elem.style.userSelect = 'none';
         elem.style.pointerEvents = 'none';
       }
@@ -5673,7 +4696,7 @@ export class Meta2d extends HTMLElement {
   }
 
   startAnimate(
-    idOrTagOrPens?: string | Pen[],
+    idOrTagOrPens: string | Pen[],
     options?: { stop?: boolean; pause?: boolean; name?: string; currentAnimation?: number },
   ) {
     let pens: Pen[];
@@ -5684,47 +4707,22 @@ export class Meta2d extends HTMLElement {
     }
 
     if (!pens) {
-      // 无目标时只控制设置了 autoPlay 的图元
-      pens = Array.from(this.penMap.values()).filter((pen) => pen.autoPlay);
+      // 如果没有指定图元，获取所有设置了 autoPlay: true 的图元
+      pens = Array.from(this.penMap.values()).filter(pen => pen.autoPlay);
       if (!pens.length) {
         return;
       }
     }
 
-    let state = PlayState.Playing;
-    let animateAction = WorkerMessage.StartAnimate;
-    if (options?.pause) {
-      state = PlayState.Paused;
-      animateAction = WorkerMessage.PauseAnimate;
-    } else if (options?.stop) {
-      state = PlayState.None;
-      animateAction = WorkerMessage.StopAnimate;
-    }
-
-    const gifPenIds = [];
-    const animatePenIds = [];
+    const penIds = [];
     const animationMap: { [penId: string]: Animation } = {};
-    const currentAnimationMap: Record<string, number> = {};
     const connectedLines: { [peiId: string]: ConnectLine[] } = {};
-    const groupPenMap = new Map<string, Pen>();
-
     for (const pen of pens) {
-      // 处理 GIF 播放状态
-      if (pen.type === 'gif') {
-        pen.play = state;
-        gifPenIds.push(pen.id);
-      }
-
-      // 处理普通动画
       if (!pen.animations) {
         continue;
       }
 
-      pen.play = state;
-      animatePenIds.push(pen.id);
-      if (pen.children?.length) {
-        for (const child of getAllPens(this.penMap, [pen])) groupPenMap.set(child.id, child);
-      }
+      penIds.push(pen.id);
       if (options?.currentAnimation != undefined) {
         animationMap[pen.id] = pen.animations[options.currentAnimation];
         pen.currentAnimation = options.currentAnimation;
@@ -5734,40 +4732,40 @@ export class Meta2d extends HTMLElement {
       } else {
         animationMap[pen.id] = pen.animations[pen.currentAnimation ?? 0];
       }
-      currentAnimationMap[pen.id] = pen.currentAnimation ?? 0;
 
       if (pen.connectedLines) {
         connectedLines[pen.id] = pen.connectedLines;
       }
     }
 
-    // 连线绘制也依赖播放状态，必须与 GIF 一起同步到 render Worker。
-    const playPenIds = [...new Set([...gifPenIds, ...animatePenIds])];
-    if (playPenIds.length) {
-      this.renderWorker.postMessage({
-        action: WorkerMessage.UpdateAnimateState, penIds: playPenIds, state, currentAnimationMap,
-      });
+    let action = WorkerMessage.StartAnimate;
+    if (options?.pause) {
+      action = WorkerMessage.PauseAnimate;
+    } else if (options?.stop) {
+      action = WorkerMessage.StopAnimate;
     }
 
-    // 同步普通动画播放状态并通知 calc Worker
-    if (animatePenIds.length) {
-      this.renderWorker.postMessage({ action: WorkerMessage.UpdateAnimateState, penIds: animatePenIds, state });
-      this.calcWorker.postMessage({
-        action: animateAction,
-        penIds: animatePenIds,
-        animationMap,
-        currentAnimationMap,
-        connectedLines,
-        groupPens: Array.from(groupPenMap.values()),
-      });
+    let state = PlayState.Playing;
+    if (options?.pause) {
+      state = PlayState.Paused;
+    } else if (options?.stop) {
+      state = PlayState.None;
     }
+
+    if (options) {
+      options.pause = undefined;
+      options.stop = undefined;
+    }
+
+    this.renderWorker.postMessage({ action: WorkerMessage.UpdateAnimateState, penIds, state });
+    this.calcWorker.postMessage({ action, penIds, animationMap, connectedLines });
   }
 
-  pauseAnimate(idOrTagOrPens?: string | Pen[]) {
+  pauseAnimate(idOrTagOrPens: string | Pen[]) {
     this.startAnimate(idOrTagOrPens, { pause: true });
   }
 
-  stopAnimate(idOrTagOrPens?: string | Pen[]) {
+  stopAnimate(idOrTagOrPens: string | Pen[]) {
     this.startAnimate(idOrTagOrPens, { stop: true });
   }
 
@@ -5892,8 +4890,6 @@ export class Meta2d extends HTMLElement {
   }
 
   private dispose() {
-    this.removeLocaleListener?.();
-    this.removeLocaleListener = undefined;
     this.resizeObserver?.disconnect();
     this.resizeObserver = undefined;
     this.resizeFrame && cancelAnimationFrame(this.resizeFrame);
@@ -5902,8 +4898,6 @@ export class Meta2d extends HTMLElement {
     this.hoverMoveFrame && cancelAnimationFrame(this.hoverMoveFrame);
     this.map?.destroy();
     this.map = undefined;
-    this.popconfirm?.destroy();
-    this.popconfirm = undefined;
     this.tooltip?.destroy();
     this.tooltip = undefined;
     this.toPngCallbacks.clear();
@@ -5917,7 +4911,6 @@ export class Meta2d extends HTMLElement {
     this.queueStopped = true;
     this.cancelProgressiveLoad();
     this.clearComponentElements();
-    this.dynamicComponents.dispose();
     themeManager.destroyStyle(this);
     this.initialized = false;
   }

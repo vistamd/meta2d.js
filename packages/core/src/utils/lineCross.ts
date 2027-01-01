@@ -1,7 +1,6 @@
 import type { Meta2d } from '../meta2d';
 import { PenCategory } from '../models/pen/const';
 import type { Pen } from '../models/pen/pen';
-import { isEffectiveVisible } from '../models/pen/service';
 import type { IValue } from '../models/pen/types';
 import type { Point } from '../models/point/point';
 
@@ -114,7 +113,7 @@ function getSupportedLines(meta2d: Meta2d): LineInfo[] {
   for (const pen of meta2d.penMap.values()) {
     if (
       pen.category !== PenCategory.Line ||
-      !isEffectiveVisible(pen, meta2d.penMap) ||
+      pen.visible === false ||
       !pen.id ||
       !pen.type ||
       !SUPPORTED_LINE_TYPES.has(pen.type) ||

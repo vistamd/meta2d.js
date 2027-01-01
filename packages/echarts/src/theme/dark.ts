@@ -1,12 +1,12 @@
 const darkTheme = {
   "darkMode": true,
   "color": [
-    "#4583FF",
-    "#45FFE0",
-    "#45C1FF",
-    "#90FFFF",
-    "#C58AFF",
-    "#7E6EFF"
+    "#4583ff",
+    "#37b3cc",
+    "#258ca6",
+    "#34bf6e",
+    "#239957",
+    "#3062da"
   ],
   "backgroundColor": "rgba(0,0,0,0)",
   "textStyle": {},
@@ -119,11 +119,11 @@ const darkTheme = {
     "smooth": false,
     "color": [
       "#4583ff",
-      "#45FFE0",
-      "#45C1FF",
-      "#90FFFF",
-      "#C58AFF",
-      "#7E6EFF"
+      "#37b3cc",
+      "#258ca6",
+      "#34bf6e",
+      "#239957",
+      "#3062da"
     ],
     "label": {
       "color": "#ffffff"

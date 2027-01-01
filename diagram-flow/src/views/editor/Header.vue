@@ -1,10 +1,16 @@
 <template>
   <div class="app-header">
     <div class="flex middle">
-      <a class="logo" href="https://le5le.com" target="_blank">
-        <img src="/favicon.ico" />
-        <span> {{ $t('乐吾乐') }}</span>
-      </a>
+      <component
+        :is="BRAND.url ? 'a' : 'div'"
+        class="logo"
+        :href="BRAND.url || undefined"
+        :target="BRAND.url ? '_blank' : undefined"
+        rel="noopener"
+      >
+        <BrandLogo :size="22" />
+        <span>{{ BRAND.shortName }}</span>
+      </component>
       <t-dropdown :minColumnWidth="200" :maxHeight="560">
         <a> {{ $t('文件') }} </a>
         <t-dropdown-menu>
@@ -42,6 +48,12 @@
           </t-dropdown-item>
           <t-dropdown-item>
             <a @click="downloadPng">{{ $t('导出为PNG') }}</a>
+          </t-dropdown-item>
+          <t-dropdown-item divider="true">
+            <a @click="saveRemote">{{ $t('保存到服务端') }}</a>
+          </t-dropdown-item>
+          <t-dropdown-item>
+            <a @click="releaseRemote">{{ $t('发布当前版本') }}</a>
           </t-dropdown-item>
         </t-dropdown-menu>
       </t-dropdown>
@@ -134,14 +146,12 @@
             <a>{{ $t('快捷键') }}</a>
           </t-dropdown-item>
           <t-dropdown-item>
-            <a href="https://doc.le5le.com" target="_blank">{{ $t('Meta2d.js教程') }}</a>
+            <a href="https://github.com/le5le-com/meta2d.js" target="_blank" rel="noopener">
+              {{ $t('Meta2d.js 开源仓库') }}
+            </a>
           </t-dropdown-item>
-
           <t-dropdown-item divider="true">
-            <a href="https://github.com/le5le-com/meta2d.js">Github</a>
-          </t-dropdown-item>
-          <t-dropdown-item>
-            <a>{{ $t('关于') }}</a>
+            <a @click="aboutVisible = true">{{ $t('关于') }}</a>
           </t-dropdown-item>
         </t-dropdown-menu>
       </t-dropdown>
@@ -158,16 +168,16 @@
           </t-dropdown-item>
         </t-dropdown-menu>
       </t-dropdown>
-      <a href="https://le5le.com/enterprise/solution" target="_blank" class="app mr-12">
-        <app-icon />
-        {{ $t('应用广场') }}
+      <a class="app mr-12" @click="aboutVisible = true">
+        <InfoCircleIcon />
+        {{ $t('关于') }}
       </a>
     </div>
   </div>
   <t-dialog v-model:visible="fileListDialogVisible" :title="$t('打开文件')" :footer="false" width="600px">
     <div class="file-list">
       <div v-for="(item, i) in currentPageMetadata" :key="i" class="file-item" @click="open(currentPageFiles[i]?.data)">
-        <img :src="thumbnailUrls.get(item.name) || '/logo.png'" alt="file" class="file-thumbnail" />
+        <img :src="thumbnailUrls.get(item.name) || '/brand-logo.svg'" alt="file" class="file-thumbnail" />
         <div class="file-item-info">
           <span>{{ item.name }}</span>
           <span class="file-item-time">
@@ -177,7 +187,7 @@
           </span>
         </div>
         <t-button theme="danger" size="small" variant="text" class="delete-button" @click.stop="delFile(item.name)">
-          <DeleteIcon slot="icon" />
+          <template #icon><DeleteIcon /></template>
         </t-button>
       </div>
     </div>
@@ -195,22 +205,62 @@
       style="margin-top: 16px; justify-content: center"
     />
   </t-dialog>
+
+  <t-dialog v-model:visible="aboutVisible" :header="$t('关于')" :footer="false" width="560px">
+    <div class="about">
+      <div class="about-head">
+        <BrandLogo :size="44" />
+        <div>
+          <div class="about-name">{{ BRAND.name }}</div>
+          <div class="about-ver">v{{ appVersion }}<template v-if="BRAND.company"> · {{ BRAND.company }}</template></div>
+        </div>
+      </div>
+      <p class="about-desc">
+        面向工业现场的 2D 组态与数据绑定设计器：绘制工艺流程画面，绑定实时数据源（MQTT / WebSocket / HTTP / SSE / SQL）与条件告警规则，发布后在运行态监视。
+      </p>
+      <div class="about-block">
+        <div class="about-title">开源归属与许可</div>
+        <p>
+          本产品基于
+          <a :href="UPSTREAM.url" target="_blank" rel="noopener">{{ UPSTREAM.name }}</a>
+          （{{ UPSTREAM.license }} License，{{ UPSTREAM.copyright }}）二次开发，并遵循其许可要求保留原始版权声明与许可文本。上游完整许可见仓库根目录
+          <code>LICENSE</code>，前端运行依赖许可清单见 <code>THIRD-PARTY-NOTICES.md</code>。
+        </p>
+      </div>
+      <div class="about-block" v-if="BRAND.url">
+        <div class="about-title">官方网站</div>
+        <p><a :href="BRAND.url" target="_blank" rel="noopener">{{ BRAND.url }}</a></p>
+      </div>
+    </div>
+  </t-dialog>
 </template>
 
 <script lang="ts" setup>
 import { onMounted, onBeforeUnmount, ref, computed, reactive, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRouter, useRoute } from 'vue-router';
-import { AppIcon, CheckIcon, Translate1Icon } from 'tdesign-icons-vue-next';
+import { CheckIcon, Translate1Icon, InfoCircleIcon } from 'tdesign-icons-vue-next';
 import { MessagePlugin } from 'tdesign-vue-next';
 import { Meta2d, FitViewOrigin, AnchorMode, RuleStyle } from '@meta2d/core';
 import { dataUpgrade } from '@meta2d/data-upgrade';
 import saveAs from 'file-saver';
 import { DeleteIcon } from 'tdesign-icons-vue-next';
 import { addFile, existFile, getFile, listFile, updateFile, deleteFile, getMetadata } from '../../services/storage';
+import {
+  createRemoteDrawing,
+  updateRemoteDrawing,
+  releaseRemoteDrawing,
+  saveRemoteCredentials,
+  loadDrawingWithCredentials,
+} from '../../services/storage/remote';
+import { sanitizeDrawing, extractCredentials } from '../../services/sanitize';
 import { readFile } from '../../services/file';
 import { useSelection, SelectionMode } from './services/selections';
 import { emitter } from './services/emitter';
+import BrandLogo from '../../components/BrandLogo.vue';
+import { BRAND, UPSTREAM } from '../../brand';
+const appVersion = __APP_VERSION__;
+const aboutVisible = ref(false);
 const { selections } = useSelection();
 
 const router = useRouter();
@@ -245,7 +295,9 @@ onMounted(async () => {
     if (meta2d) {
       clearInterval(timer);
 
-      if (route.query.name) {
+      if (route.query.drawingId) {
+        openRemoteDrawing(route.query.drawingId as string);
+      } else if (route.query.name) {
         openFile(route.query.name as string);
       }
     }
@@ -338,7 +390,7 @@ const newFile = () => {
     return;
   }
 
-  meta2d.open({ name: filename.value, rule: { enable: true, style: RuleStyle.Simple } });
+  meta2d.open({ name: filename.value, rule: { enable: true, style: RuleStyle.Simple } } as any);
   selections.mode = SelectionMode.File;
 
   router.replace({
@@ -371,9 +423,21 @@ const delFile = async (name: string) => {
   fileMetadatas.value = await getMetadata();
 };
 
+/** 凭据存入独立凭据库（图纸 JSON 不携带明文） */
+const syncCredentials = async (drawingId: string, raw: any) => {
+  const creds = extractCredentials(raw);
+  await Promise.all(
+    Object.entries(creds).map(([dsId, c]) => saveRemoteCredentials(drawingId, dsId, c))
+  );
+};
+
 const save = async () => {
-  const data = meta2d.getData() as any;
+  const raw = meta2d.getData() as any;
+  const { data, removed } = sanitizeDrawing(raw);
   data.name = filename.value;
+  if (route.query.drawingId && removed.length) {
+    try { await syncCredentials(route.query.drawingId as string, raw); } catch { /* 凭据同步失败不阻断本地保存 */ }
+  }
   const thumbnail = await generateThumbnail();
 
   let err: string | void;
@@ -411,7 +475,7 @@ const saveas = async () => {
       return;
     }
   }
-  const data = meta2d.getData();
+  const { data } = sanitizeDrawing(meta2d.getData() as any);
   data.name = name;
 
   const thumbnail = await generateThumbnail();
@@ -450,7 +514,7 @@ const deletaThumbnailUrl = (name: string) => {
 const getThumbnailUrl = () => {
   currentPageFiles.value.forEach((item: any, index: number) => {
     if (!item || !item.thumbnail) {
-      return '/logo.png';
+      return '/brand-logo.svg';
     }
     const name = currentPageMetadata.value[index].name;
     if (thumbnailUrls.value.has(name)) {
@@ -486,7 +550,7 @@ const generateThumbnail = (): Promise<Blob | null> => {
 };
 
 const download = () => {
-  const data = meta2d.getData();
+  const { data, removed } = sanitizeDrawing(meta2d.getData() as any);
 
   saveAs(
     new Blob([JSON.stringify(data)], {
@@ -494,6 +558,77 @@ const download = () => {
     }),
     `${filename.value || data.name || 'meta2d'}.json`
   );
+  if (removed.length) {
+    MessagePlugin.success(`已导出脱敏图纸（移除 ${removed.length} 处连接凭据）`);
+  } else {
+    MessagePlugin.success(t('下载成功'));
+  }
+};
+
+/** 保存到后端图纸库，凭据分离到独立凭据库 */
+const saveRemote = async () => {
+  if (!meta2d) {
+    MessagePlugin.error(t('编辑器还未加载'));
+    return;
+  }
+  const raw = meta2d.getData() as any;
+  const { data, removed } = sanitizeDrawing(raw);
+  data.name = filename.value;
+  try {
+    const id = route.query.drawingId as string | undefined;
+    const version = route.query.version ? Number(route.query.version) : undefined;
+    const res = id
+      ? await updateRemoteDrawing(id, data, version)
+      : await createRemoteDrawing(filename.value, data);
+    await syncCredentials(res.id, raw);
+    await router.replace({
+      path: route.path,
+      query: { drawingId: res.id, version: String(res.version) },
+    });
+    const pruned = res.prunedCredentials?.length ? `，已清理 ${res.prunedCredentials.length} 项失效凭据` : '';
+    MessagePlugin.success(
+      `已保存到服务端 v${res.version}${removed.length ? `，凭据已独立存储（脱敏 ${removed.length} 处）` : ''}${pruned}`
+    );
+  } catch (err: any) {
+    MessagePlugin.error('服务端保存失败：' + err.message);
+  }
+};
+
+/** 发布当前服务端版本（运行页按 release=1 加载） */
+const releaseRemote = async () => {
+  const id = route.query.drawingId as string | undefined;
+  if (!id) {
+    MessagePlugin.warning('请先执行「保存到服务端」');
+    return;
+  }
+  try {
+    const res = await releaseRemoteDrawing(id);
+    const pruned = res.prunedCredentials?.length ? `，已清理 ${res.prunedCredentials.length} 项失效凭据` : '';
+    MessagePlugin.success(`已发布 v${res.releaseVersion} 为运行版本${pruned}`);
+  } catch (err: any) {
+    MessagePlugin.error('发布失败：' + err.message);
+  }
+};
+
+/** 从服务端加载图纸并注入内存凭据 */
+const openRemoteDrawing = async (id: string) => {
+  try {
+    const rec = await loadDrawingWithCredentials(id, {
+      release: route.query.release === '1',
+    });
+    filename.value = rec.name;
+    open(JSON.stringify(rec.data), true);
+    await router.replace({
+      path: route.path,
+      query: {
+        drawingId: rec.id,
+        version: String(rec.version),
+        ...(route.query.release ? { release: route.query.release } : {}),
+      },
+    });
+  } catch (err: any) {
+    MessagePlugin.error('加载服务端图纸失败：' + err.message);
+  }
 };
 
 const downloadPng = () => {
@@ -599,6 +734,7 @@ function changeLanguage(v) {
     font-size: 15px;
     font-weight: 500;
     margin-top: -2px;
+    white-space: nowrap;
     img {
       height: 22px;
       margin-right: 6px;
@@ -698,5 +834,46 @@ function changeLanguage(v) {
   align-items: center;
   justify-content: center;
   color: var(--color-gray);
+}
+.about {
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--color-darkgray, #333);
+  .about-head {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    margin-bottom: 12px;
+  }
+  .about-name {
+    font-size: 16px;
+    font-weight: 600;
+  }
+  .about-ver {
+    font-size: 12px;
+    color: var(--color-gray, #888);
+  }
+  .about-desc {
+    margin: 0 0 12px;
+  }
+  .about-block {
+    margin-top: 12px;
+  }
+  .about-title {
+    font-weight: 600;
+    margin-bottom: 4px;
+  }
+  p {
+    margin: 0;
+  }
+  code {
+    background: #f3f5f8;
+    padding: 1px 5px;
+    border-radius: 3px;
+    font-size: 12px;
+  }
+  a {
+    color: #2f6bff;
+  }
 }
 </style>

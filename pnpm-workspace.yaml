@@ -1,6 +1,8 @@
 packages:
   - packages/*
   - diagram-flow
+  - diagram-flow-server
+  - e2e
   - examples/*
 
 allowBuilds:

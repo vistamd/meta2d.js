@@ -1,0 +1,30 @@
+# 本地开发 / 验证用 PostgreSQL（不用于生产）
+# 用法：
+#   docker compose up -d
+#   STORE_DRIVER=postgres DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5600/diagram_flow node server.mjs
+#   docker compose down          # 停止并删除容器（数据卷保留）
+#   docker compose down -v       # 同时删除数据卷
+#
+# 宿主机端口默认 5600（系统 5432 可能已被本机 PostgreSQL 占用）；
+# 可用 PG_HOST_PORT 覆盖，例如：PG_HOST_PORT=5601 docker compose up -d
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: diagram-flow-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: diagram_flow
+    ports:
+      - "127.0.0.1:${PG_HOST_PORT:-5600}:5432"
+    volumes:
+      - diagram_flow_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d diagram_flow"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  diagram_flow_pgdata:

@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'diagram-flow/**'
+      - 'diagram-flow-server/**'
+      - 'e2e/**'
+      - 'packages/**'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - '.github/workflows/ci.yml'
+  pull_request:
+    paths:
+      - 'diagram-flow/**'
+      - 'diagram-flow-server/**'
+      - 'e2e/**'
+      - 'packages/**'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - '.github/workflows/ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: 类型检查 / Lint / 构建 / 端到端回归
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: diagram_flow
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d diagram_flow"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        # 版本由根 package.json 的 packageManager 字段决定（pnpm@10.13.1，与 lockfile 一致）。
+        # 不要同时传 version，否则 action 会报 "Multiple versions of pnpm specified"。
+        uses: pnpm/action-setup@v6
+        with:
+          cache: true
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Toolchain versions
+        run: |
+          node -v
+          pnpm -v
+          google-chrome --version || true
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Backend unit tests (file / sqlite / postgres)
+        run: pnpm --filter diagram-flow-store test
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/diagram_flow
+
+      - name: Typecheck
+        run: pnpm --filter diagram-flow typecheck
+
+      - name: Lint
+        run: pnpm --filter diagram-flow lint
+
+      - name: Build
+        run: pnpm --filter diagram-flow build
+
+      - name: E2E (real MQTT / delivery / link resilience / hot update / store+audit / silent point)
+        run: pnpm --filter diagram-flow-e2e test
+
+      - name: Stress (50 drawings × 200 points + 50 release pollers, file driver)
+        run: pnpm --filter diagram-flow-e2e stress
+
+      - name: "E2E (PostgreSQL driver: multi-site / audit / credentials / restart)"
+        run: pnpm --filter diagram-flow-e2e test:pg
+        env:
+          DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/diagram_flow
+
+      - name: Stress (50 drawings × 200 points, SQLite driver)
+        run: pnpm --filter diagram-flow-e2e stress
+        env:
+          STORE_DRIVER: sqlite
+
+      - name: Stress (50 drawings × 200 points, PostgreSQL driver)
+        run: pnpm --filter diagram-flow-e2e stress:pg
+        env:
+          DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/diagram_flow
+
+      - name: Upload E2E artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-results
+          path: e2e/results
+          if-no-files-found: warn
+          retention-days: 14

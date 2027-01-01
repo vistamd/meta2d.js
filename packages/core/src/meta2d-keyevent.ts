@@ -1,12 +1,11 @@
 import { WorkerMessage, AlignType, AnchorMode, FitViewOrigin, Mode, InteractionMode } from './types';
 import { KeyEventPen } from './const/keyEvent';
 import { Meta2d } from './meta2d';
-import { scaleCanvas, resizePens, deleteActiveGuideLine } from './meta2d-mouse';
+import { scaleCanvas, resizePens } from './meta2d-mouse';
 import {
   getBlock,
   HandleType,
   IndexPlan,
-  isFlexContainer,
   planAfterBlock,
   planAppendToParent,
   patchClone,
@@ -14,7 +13,6 @@ import {
   Pen,
   PenCategory,
   reconnectLine,
-  relayoutFlexContainers,
   TextAlign,
   translatePen,
   translateRect,
@@ -217,27 +215,6 @@ function c(this: Meta2d, e: KeyboardEvent) {
     void this.onCopy(e);
     return;
   }
-  // 编辑态按住 C 配合框选创建容器（松开 C 取消，见 releaseContainerSelectKey）
-  if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat && this.options.mode === Mode.Edit) {
-    this.containerSelectKeyDown = true;
-  }
-}
-
-/** 松开 C：清除按住状态；正在框选创建容器时取消（清掉选框和按下状态，不创建容器）。返回 true 表示已取消 */
-export function releaseContainerSelectKey(this: Meta2d, e: KeyboardEvent): boolean {
-  if (e.key !== 'c' && e.key !== 'C' && e.code !== 'KeyC') {
-    return false;
-  }
-  this.containerSelectKeyDown = false;
-  if (!this.containerSelecting) {
-    return false;
-  }
-
-  this.containerSelecting = false;
-  this.mousedown = undefined;
-  this.hoverWorker.postMessage({ action: WorkerMessage.SelectPens });
-  this.interactionStateMachine.transition(InteractionMode.None);
-  return true;
 }
 
 function d(this: Meta2d, e: KeyboardEvent) {
@@ -480,10 +457,6 @@ function removeHandle(this: Meta2d, e: KeyboardEvent) {
 }
 
 async function del(this: Meta2d) {
-  // 有选中的参考线时优先删除参考线
-  if (deleteActiveGuideLine.call(this)) {
-    return;
-  }
   if (!this.activePens.length) {
     return;
   }
@@ -839,11 +812,7 @@ function addPenByKey(this: Meta2d, e: KeyboardEvent) {
   this.addPens(add, Mode.Edit);
 }
 
-/**
- * @param fromDrag 是否来自鼠标拖拽松手。方向键微调、对齐画布等也会调用这里，
- *   它们不应把子图元移出 flex 容器（否则按一下方向键图元就脱离了容器）
- */
-export function translatePens(this: Meta2d, dx: number, dy: number, logAction?: boolean, fromDrag?: boolean) {
+export function translatePens(this: Meta2d, dx: number, dy: number, logAction?: boolean) {
   if (this.activePens.every((pen) => pen.locked)) {
     return;
   }
@@ -883,8 +852,7 @@ export function translatePens(this: Meta2d, dx: number, dy: number, logAction?: 
   } else if (this.activePens.length === 1 && this.activePens[0].parentId) {
     parent = this.penMap.get(this.activePens[0].parentId);
 
-    // flex 容器的子图元只在鼠标拖出时才移出；其他平移保持在容器内，由下方重新布局复位
-    if (parent.container && parent.category !== PenCategory.Line && (fromDrag || !isFlexContainer(parent))) {
+    if (parent.container && parent.category !== PenCategory.Line) {
       // 移出容器
       beforeUpdate.push(patchClone(parent, { children: parent.children && [...parent.children], patchFlag: PatchFlag.Rect }));
 
@@ -913,27 +881,6 @@ export function translatePens(this: Meta2d, dx: number, dy: number, logAction?: 
 
     activePens.push(patchClone(item, { textBox: item.textBox }));
   });
-
-  // flex 容器：拖入 / 容器内拖动后按落点调整顺序并重新布局；拖出时原容器（parent）重新排剩余子图元。
-  // 布局结果并入本次 beforeUpdate / update，撤销、协作与连线重算（下方按 update 收集）都能覆盖到。
-  const flexContainers = new Set<Pen>();
-  const flexMoved = new Set<string>();
-  for (const item of this.activePens) {
-    const flexParent = item.parentId ? this.penMap.get(item.parentId) : undefined;
-    if (isFlexContainer(flexParent)) {
-      flexContainers.add(flexParent);
-      flexMoved.add(item.id);
-    }
-  }
-  parent && flexContainers.add(parent);
-  const flexRelaid = relayoutFlexContainers(
-    this.penMap,
-    flexContainers,
-    beforeUpdate,
-    update,
-    PatchFlag.Active | PatchFlag.Rect | PatchFlag.Index,
-    flexMoved,
-  );
 
   // 整条连线发生平移时，两端不再位于原图元锚点上，必须立即断开双向连接。
   // 此时 beforeUpdate 已保存移动前的连线快照，节点快照和断连结果继续并入同一次操作，保证撤销与协作一致。
@@ -1081,12 +1028,11 @@ export function translatePens(this: Meta2d, dx: number, dy: number, logAction?: 
   logAction && this.pushAction({ beforeUpdate, update, beforeBoundary, boundary, activeIds });
 
   // 通知calc计算包围盒和局部重绘pens
-  // 经过 flex 布局后选中图元不一定落在平移后的控制框里，不传 activeBoundary，让 calc 按最新位置重算
   this.calcWorker.postMessage({
     action: WorkerMessage.Active,
     calcBoundary: true,
     pens: activePens,
-    activeBoundary: flexRelaid ? undefined : this.activeBoundary,
+    activeBoundary: this.activeBoundary,
   });
 
   if (this.options.mode && this.collaborate) {
@@ -1094,21 +1040,5 @@ export function translatePens(this: Meta2d, dx: number, dy: number, logAction?: 
       action: WorkerMessage.Patch,
       patch: { beforeUpdate, update },
     });
-  }
-  // 整线移动只通知实际解除的端点；节点与线一起移动且连接保持时不发送。
-  for (const id of translatedLineIds) {
-    const previous = beforeUpdateMap.get(id);
-    const current = updateMap.get(id);
-    for (const [index, anchor] of (previous?.anchors || []).entries()) {
-      if (index !== 0 && index !== previous.anchors.length - 1) continue;
-      if (!anchor.connectedPen || !anchor.connectedAnchor) continue;
-      const next = index === 0 ? current?.anchors?.[0] : current?.anchors?.at(-1);
-      if (next?.connectedPen === anchor.connectedPen && next?.connectedAnchor === anchor.connectedAnchor) continue;
-      const pen = this.penMap.get(anchor.connectedPen);
-      this.emitter.emit('disconnectLine', {
-        line: current, lineAnchor: next || anchor, pen,
-        anchor: pen?.anchors?.find((item) => item.id === anchor.connectedAnchor),
-      });
-    }
   }
 }

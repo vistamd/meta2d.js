@@ -8,7 +8,6 @@ export enum InteractiveType {
   None,
   Style = 1, // 0001
   Event = 1 << 1, // 0010
-  IgnoreEvent = 1 << 2, // 0100 运行模式下忽略鼠标事件，穿透到下层图元
 }
 
 export enum ConnectDirection {
@@ -67,7 +66,6 @@ export enum LineAnimationType {
   Icon, // 图标
   Pen, // 画笔
   Element, // 元素
-  Breath, // 呼吸
 }
 
 export enum InputMode {
