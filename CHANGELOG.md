@@ -6,7 +6,7 @@
 
 ## [0.7.0] - 2027-01-02
 
-> α 批次（M1 用户体系与强认证）；β 将追加 M2 编辑锁 / M3 冲突增强，γ 追加 M4 多实例 / M5 遗留项。
+> α 批次（M1 用户体系与强认证）；β 批次（M2 编辑锁 / Presence）；M3 冲突增强、γ 批次 M4 多实例 / M5 遗留项排后续。
 
 ### 新增（M1 用户体系与强认证）
 - **用户表三驱动持久化**：`users` 存储（file `data/users.json` / sqlite `users` 表 / pg `users` 表同契约：username 唯一主键、passwordHash、role、createdAt/createdBy），方法 `listUsers / getUserByUsername / createUser / updateUserPassword / updateUserRole / deleteUser / getUserAuth`（登录版含哈希，不越出存储层），纳入三驱动契约单测。
@@ -17,9 +17,17 @@
 - **前端登录**：全局登录弹窗（任意页面 API 401 自动弹出；登录/当前身份/注销），Bearer 令牌接入两个 API 封装（alarms / storage/remote）；已登录时操作员名恒用会话身份（legacy localStorage 仅未登录回退，兼容期一版）。
 - **开关与兼容**：`YWCS_AUTH=on` 启用；本批次默认 off（存量部署与既有 e2e 零影响），默认翻转排 0.7.0 后续批次。
 
+### 新增（M2 编辑锁 / Presence，β 批次）
+- **编辑锁三驱动持久化**：`edit_locks` 存储（file `data/locks/<drawingId>.json` / sqlite `edit_locks` 表 / pg `edit_locks` 表同契约：`drawing_id` 主键、holder、role、acquiredAt、expiresAt），方法 `getEditLock / acquireEditLock / renewEditLock / releaseEditLock`；TTL 由 `EDIT_LOCK_TTL_SECONDS` 配置（默认 120s），过期锁读取路径惰性失效；同 holder 重复获取视为续期，他人持锁 409 回传 holder/role/acquiredAt。
+- **锁路由与权限**：`GET/POST/DELETE /api/drawings/:id/edit-lock`。`YWCS_AUTH=on` 时 acquire/renew/release 限 `engineer+`（`operator` 403），`takeover` 限 `admin` 并写审计 `drawing.lock.takeover`（detail `{ holder, from }`）；错误响应透传 `details` 供 409 回传持锁人。`YWCS_AUTH=off` 时匿名锁空转（`anonymous` 同 holder 不互斥），存量部署零影响。
+- **前端编辑锁**：新增 `services/editLock.ts`（获取 / 30s 心跳续期 / 页面卸载 `keepalive` 释放 / 接管）；`Header.vue` 编辑器打开服务端图纸自动加锁，他人持锁显示横幅并**软只读**（拦截「保存到服务端」「发布当前版本」并提示）；`admin` 显示「接管编辑」按钮。核心画布无全局只读 API，真正防覆盖写仍由 `baseVersion` 乐观锁兜底。
+- **文档**：操作手册新增 4.11「编辑锁与协同」；验收清单新增 D9。
+
 ### 验证
 - 服务端单测新增 `auth.test.mjs`：哈希/规范化/会话 TTL、三驱动 users 契约、HTTP 鉴权全链（401/403/审计 actor/最后 admin 保护/注销失效），含 PostgreSQL 实库。
+- 服务端单测新增 `edit-lock.test.mjs`：规范化/TTL 判定、三驱动 `edit_locks` 契约（获取/冲突/续期/过期/释放/接管）、HTTP 角色矩阵 + 409 holder + 接管审计 + auth off 匿名兼容，含 PostgreSQL 实库。
 - E2E 新增 `auth-e2e.mjs`（A18，纳入默认回归）：UI 401 自动弹窗 → op1 登录 → 历史归档写通 → 角色矩阵 → 审计 actor → 注销失效；`YWCS_ADMIN_PASSWORD` 引导与默认密码拒绝。
+- E2E 新增 `lock-e2e.mjs`（A19，纳入默认回归）：eng1 加锁 → eng2 编辑器横幅 + 保存被拦截（版本不变）→ admin UI 接管 + 审计 → 接管后保存恢复 → 被接管方 409 → 释放后锁为空。
 - 版本 0.7.0（VERSION + 三包）。
 
 ## [0.6.0] - 2027-01-02

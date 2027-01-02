@@ -24,7 +24,7 @@ import {
   HISTORY_POINTS_CAP,
   HISTORY_COMPACT_BYTES,
 } from './alarm-history.mjs';
-import { normalizeUser, normalizeRole, normalizeUsername, sanitizeUser } from './auth.mjs';
+import { normalizeUser, normalizeRole, normalizeUsername, sanitizeUser, normalizeEditLock, lockAlive, editLockTtlMs } from './auth.mjs';
 
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 export const DEFAULT_SITE = 'default';
@@ -103,6 +103,7 @@ export class DrawingStore {
     this.shelvesDir = path.join(this.dataDir, 'shelves');
     this.historyDir = path.join(this.dataDir, 'history');
     this.usersPath = path.join(this.dataDir, 'users.json');
+    this.locksDir = path.join(this.dataDir, 'locks');
     /** 每图纸历史惰性清理节流：drawingId -> 上次保留期清理时间 */
     this.historyPurgeAt = new Map();
     /** 每图纸压实后累计追加行数（估算容量触发压实） */
@@ -140,6 +141,7 @@ export class DrawingStore {
     await fs.mkdir(this.alarmsDir, { recursive: true });
     await fs.mkdir(this.shelvesDir, { recursive: true });
     await fs.mkdir(this.historyDir, { recursive: true });
+    await fs.mkdir(this.locksDir, { recursive: true });
     this.migratedCredentials = await this.migrateCredentials();
   }
 
@@ -746,6 +748,81 @@ export class DrawingStore {
       if (next.length === list.length) throw httpError(404, 'User not found');
       await writeJsonAtomic(this.usersPath, next);
       return { username: key, removed: true };
+    });
+  }
+
+  // ---- 编辑锁（edit-lock，0.7.0 β）：data/locks/{drawingId}.json，心跳续期、超时自动失效 ----
+
+  lockPath(drawingId) {
+    return path.join(this.locksDir, `${drawingId}.json`);
+  }
+
+  async readLockUnlocked(drawingId) {
+    try {
+      const parsed = JSON.parse(await fs.readFile(this.lockPath(drawingId), 'utf8'));
+      return lockAlive(parsed) ? parsed : null;
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      return null;
+    }
+  }
+
+  async getEditLock(drawingId) {
+    const rec = await this.readRecord(drawingId);
+    const lock = await this.readLockUnlocked(drawingId);
+    return { site: rec.site, lock };
+  }
+
+  /** 获取/续期锁；他人持有且未 takeover 时 409（error 携带 holder 信息） */
+  async acquireEditLock(drawingId, { holder, role, takeover = false } = {}) {
+    return this.withLock(`lock:${drawingId}`, async () => {
+      const rec = await this.readRecord(drawingId);
+      const now = Date.now();
+      const norm = normalizeEditLock({ holder, role }, now, editLockTtlMs());
+      if (!norm) throw httpError(400, 'Invalid lock holder');
+      const current = await this.readLockUnlocked(drawingId);
+      if (current && current.holder !== norm.holder) {
+        if (!takeover) {
+          const e = httpError(409, `Drawing is being edited by ${current.holder}`);
+          e.details = { holder: current.holder, role: current.role, acquiredAt: current.acquiredAt };
+          throw e;
+        }
+        const previous = { holder: current.holder, role: current.role };
+        await writeJsonAtomic(this.lockPath(drawingId), norm);
+        return { site: rec.site, lock: norm, takeoverFrom: previous };
+      }
+      await writeJsonAtomic(this.lockPath(drawingId), norm);
+      return { site: rec.site, lock: norm, takeoverFrom: null };
+    });
+  }
+
+  /** 心跳续期；非本人持锁（被接管/过期重取）时 404 */
+  async renewEditLock(drawingId, holder) {
+    return this.withLock(`lock:${drawingId}`, async () => {
+      await this.readRecord(drawingId);
+      const now = Date.now();
+      const norm = normalizeEditLock({ holder }, now, editLockTtlMs());
+      if (!norm) throw httpError(400, 'Invalid lock holder');
+      const current = await this.readLockUnlocked(drawingId);
+      if (!current || current.holder !== norm.holder) {
+        throw httpError(404, 'Edit lock not held by you');
+      }
+      current.expiresAt = norm.expiresAt;
+      await writeJsonAtomic(this.lockPath(drawingId), current);
+      return { lock: current };
+    });
+  }
+
+  /** 释放锁；非本人持锁时 404（admin 接管走 acquire takeover，不在此处） */
+  async releaseEditLock(drawingId, holder) {
+    return this.withLock(`lock:${drawingId}`, async () => {
+      await this.readRecord(drawingId);
+      const current = await this.readLockUnlocked(drawingId);
+      if (!current || current.holder !== normalizeUsername(holder)) {
+        throw httpError(404, 'Edit lock not held by you');
+      }
+      await fs.rm(this.lockPath(drawingId), { force: true });
+      return { released: true };
     });
   }
 

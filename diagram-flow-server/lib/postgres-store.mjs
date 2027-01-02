@@ -26,7 +26,7 @@ import {
   alarmStateOf,
   ALARM_EVENTS_CAP,
 } from './alarm-history.mjs';
-import { normalizeUser, normalizeRole, normalizeUsername, sanitizeUser } from './auth.mjs';
+import { normalizeUser, normalizeRole, normalizeUsername, sanitizeUser, normalizeEditLock, lockAlive, editLockTtlMs } from './auth.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -219,6 +219,13 @@ export class PostgresStore {
           created_at BIGINT NOT NULL,
           updated_by TEXT,
           updated_at BIGINT
+        );
+        CREATE TABLE IF NOT EXISTS edit_locks (
+          drawing_id TEXT PRIMARY KEY REFERENCES drawings(id) ON DELETE CASCADE,
+          holder TEXT NOT NULL,
+          role TEXT,
+          acquired_at BIGINT NOT NULL,
+          expires_at BIGINT NOT NULL
         );
       `);
       if (this.cipher) {
@@ -1022,6 +1029,114 @@ export class PostgresStore {
       if (!del.rowCount) throw httpError(404, 'User not found');
       await client.query('COMMIT');
       return { username: key, removed: true };
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* 忽略回滚失败 */ }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  // ---- 编辑锁（edit-lock，0.7.0 β）：事务内行锁保证跨实例原子获取/接管 ----
+
+  lockRowToLock(r) {
+    return { holder: r.holder, role: r.role || 'operator', acquiredAt: Number(r.acquired_at), expiresAt: Number(r.expires_at) };
+  }
+
+  async getEditLock(drawingId) {
+    await this.init();
+    const siteRes = await this.pool.query('SELECT site FROM drawings WHERE id = $1', [drawingId]);
+    if (!siteRes.rows.length) throw httpError(404, 'Drawing not found');
+    const { rows } = await this.pool.query('SELECT * FROM edit_locks WHERE drawing_id = $1', [drawingId]);
+    const lock = rows.length && lockAlive(this.lockRowToLock(rows[0])) ? this.lockRowToLock(rows[0]) : null;
+    return { site: siteRes.rows[0].site || null, lock };
+  }
+
+  async acquireEditLock(drawingId, { holder, role, takeover = false } = {}) {
+    await this.init();
+    const norm = normalizeEditLock({ holder, role }, Date.now(), editLockTtlMs());
+    if (!norm) throw httpError(400, 'Invalid lock holder');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const own = await client.query('SELECT id, site FROM drawings WHERE id = $1 FOR UPDATE', [drawingId]);
+      if (!own.rows.length) throw httpError(404, 'Drawing not found');
+      const site = own.rows[0].site || null;
+      const currentRes = await client.query('SELECT * FROM edit_locks WHERE drawing_id = $1 FOR UPDATE', [drawingId]);
+      const currentLock = currentRes.rows.length && lockAlive(this.lockRowToLock(currentRes.rows[0]))
+        ? this.lockRowToLock(currentRes.rows[0])
+        : null;
+      let takeoverFrom = null;
+      if (currentLock && currentLock.holder !== norm.holder) {
+        if (!takeover) {
+          const e = httpError(409, `Drawing is being edited by ${currentLock.holder}`);
+          e.details = { holder: currentLock.holder, role: currentLock.role, acquiredAt: currentLock.acquiredAt };
+          throw e;
+        }
+        takeoverFrom = { holder: currentLock.holder, role: currentLock.role };
+      }
+      await client.query(
+        `INSERT INTO edit_locks (drawing_id, holder, role, acquired_at, expires_at)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (drawing_id)
+         DO UPDATE SET holder = EXCLUDED.holder, role = EXCLUDED.role, acquired_at = EXCLUDED.acquired_at, expires_at = EXCLUDED.expires_at`,
+        [drawingId, norm.holder, norm.role, norm.acquiredAt, norm.expiresAt]
+      );
+      await client.query('COMMIT');
+      return { site, lock: norm, takeoverFrom };
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* 忽略回滚失败 */ }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async renewEditLock(drawingId, holder) {
+    await this.init();
+    const norm = normalizeEditLock({ holder }, Date.now(), editLockTtlMs());
+    if (!norm) throw httpError(400, 'Invalid lock holder');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const own = await client.query('SELECT id FROM drawings WHERE id = $1 FOR UPDATE', [drawingId]);
+      if (!own.rows.length) throw httpError(404, 'Drawing not found');
+      const currentRes = await client.query('SELECT * FROM edit_locks WHERE drawing_id = $1 FOR UPDATE', [drawingId]);
+      const currentLock = currentRes.rows.length && lockAlive(this.lockRowToLock(currentRes.rows[0]))
+        ? this.lockRowToLock(currentRes.rows[0])
+        : null;
+      if (!currentLock || currentLock.holder !== norm.holder) {
+        throw httpError(404, 'Edit lock not held by you');
+      }
+      await client.query('UPDATE edit_locks SET expires_at = $1 WHERE drawing_id = $2', [norm.expiresAt, drawingId]);
+      await client.query('COMMIT');
+      return { lock: { ...currentLock, expiresAt: norm.expiresAt } };
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* 忽略回滚失败 */ }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async releaseEditLock(drawingId, holder) {
+    await this.init();
+    const key = normalizeUsername(holder);
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const own = await client.query('SELECT id FROM drawings WHERE id = $1 FOR UPDATE', [drawingId]);
+      if (!own.rows.length) throw httpError(404, 'Drawing not found');
+      const currentRes = await client.query('SELECT * FROM edit_locks WHERE drawing_id = $1 FOR UPDATE', [drawingId]);
+      const currentLock = currentRes.rows.length && lockAlive(this.lockRowToLock(currentRes.rows[0]))
+        ? this.lockRowToLock(currentRes.rows[0])
+        : null;
+      if (!currentLock || currentLock.holder !== key) {
+        throw httpError(404, 'Edit lock not held by you');
+      }
+      await client.query('DELETE FROM edit_locks WHERE drawing_id = $1', [drawingId]);
+      await client.query('COMMIT');
+      return { released: true };
     } catch (err) {
       try { await client.query('ROLLBACK'); } catch { /* 忽略回滚失败 */ }
       throw err;

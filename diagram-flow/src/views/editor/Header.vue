@@ -1,5 +1,16 @@
 <template>
   <div class="app-header">
+    <!-- 编辑锁横幅（0.7.0 β）：他人持锁 → 软只读（禁保存/发布）+ 提示；admin 可接管 -->
+    <div
+      v-if="editLockState.state === 'other'"
+      class="lock-banner"
+      data-testid="lock-banner"
+    >
+      <span class="lock-text">🔒 {{ editLockState.lock?.holder || '其他用户' }} 正在编辑，保存/发布已禁用（改动不会被覆盖，保存前请协调）</span>
+      <t-button v-if="canTakeover()" size="small" variant="outline" theme="warning" data-testid="lock-takeover" @click="onTakeover">
+        接管编辑
+      </t-button>
+    </div>
     <div class="flex middle">
       <component
         :is="BRAND.url ? 'a' : 'div'"
@@ -291,6 +302,7 @@ import {
   loadDrawingWithCredentials,
 } from '../../services/storage/remote';
 import { sanitizeDrawing, extractCredentials } from '../../services/sanitize';
+import { editLockState, acquireFor, releaseFor, takeoverFor, canTakeover } from '../../services/editLock';
 import { readFile } from '../../services/file';
 import { useSelection, SelectionMode } from './services/selections';
 import { emitter } from './services/emitter';
@@ -360,11 +372,15 @@ onMounted(async () => {
 
       if (route.query.drawingId) {
         openRemoteDrawing(route.query.drawingId as string);
+        acquireFor(route.query.drawingId as string).catch(() => {});
       } else if (route.query.name) {
         openFile(route.query.name as string);
       }
     }
   }, 50);
+
+  // 页面卸载尽力释放锁（服务端 TTL 兜底）
+  window.addEventListener('beforeunload', onBeforeUnload);
 
   emitter.on('new', newFile);
   emitter.on('save', save);
@@ -376,12 +392,31 @@ onMounted(async () => {
   emitter.on('saveas', saveas);
 });
 
+const lockedDrawingId = () => route.query.drawingId as string | undefined;
+const onBeforeUnload = () => {
+  const id = lockedDrawingId();
+  if (id) releaseFor(id, true);
+};
+
 onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', onBeforeUnload);
+  const id = lockedDrawingId();
+  if (id) releaseFor(id).catch(() => {});
   thumbnailUrls.value.forEach((url) => {
     URL.revokeObjectURL(url);
   });
   thumbnailUrls.value.clear();
 });
+
+/** 他人持锁时软只读：禁止保存/发布（防覆盖写由 baseVersion 乐观锁兜底） */
+const lockedByOther = () => editLockState.value.state === 'other';
+const onTakeover = async () => {
+  const id = lockedDrawingId();
+  if (!id) return;
+  const ok = await takeoverFor(id);
+  if (ok) MessagePlugin.success('已接管编辑锁');
+  else MessagePlugin.error('接管失败：锁状态已变化，请刷新后重试');
+};
 
 const open = (text: string, local = false) => {
   if (!text) {
@@ -648,6 +683,10 @@ const saveRemote = async () => {
     MessagePlugin.error(t('编辑器还未加载'));
     return;
   }
+  if (lockedByOther()) {
+    MessagePlugin.warning(`他人正在编辑（${editLockState.value.lock?.holder || ''}），保存已禁用；如需编辑请协调或由管理员接管`);
+    return;
+  }
   const raw = meta2d.getData() as any;
   const { data, removed } = sanitizeDrawing(raw);
   data.name = filename.value;
@@ -673,6 +712,10 @@ const saveRemote = async () => {
 
 /** 发布当前服务端版本（运行页按 release=1 加载） */
 const releaseRemote = async () => {
+  if (lockedByOther()) {
+    MessagePlugin.warning(`他人正在编辑（${editLockState.value.lock?.holder || ''}），发布已禁用`);
+    return;
+  }
   const id = route.query.drawingId as string | undefined;
   if (!id) {
     MessagePlugin.warning('请先执行「保存到服务端」');
@@ -796,6 +839,21 @@ function changeLanguage(v) {
 }
 </script>
 <style lang="postcss" scoped>
+.lock-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 16px;
+  background: var(--color-warning-bg, #fff7e6);
+  border-bottom: 1px solid var(--color-warning-border, #ffd591);
+  color: var(--color-warning, #d46b08);
+  font-size: 12px;
+  line-height: 1.5;
+  .lock-text {
+    flex: 1;
+  }
+}
 .app-header {
   display: grid;
   grid-template-columns: 1fr 2fr 1fr;

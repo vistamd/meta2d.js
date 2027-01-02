@@ -45,6 +45,7 @@ node run-all.mjs hot-update-e2e stress   # 只跑指定套件，可任意组合�
 | 部署演练（P0-1） | `deploy-rehearsal.mjs` | HTTPS 8443 / 后端 3115 / TCP 18835 / WS 19005 / 状态 19105 / CDP 9229 / Nginx 容器 | 自签 CA + `nginx:1.27-alpine` + `/hmi/` 子路径构建；校验 CA 链、SPA 刷新、API/WSS 反代、根路径隔离、带认证 WSS 推数与混合内容（12 项，结果写 `outputs/deploy-rehearsal-report.json`） |
 | 备份恢复演练（P0-2） | `backup-restore-e2e.mjs` | 后端 3121/3122/3123 / TCP 18841 / Docker PG 5600 | 三驱动写入 2 站点 2 图纸 3 版本 + 2 条密文凭据 + 7 条审计 → 备份（`$DATA_DIR` 冷备 / `pg_dump -n <schema>`）→ 清空/DROP SCHEMA → 恢复 → 快照与密文字节一致、凭据解密联调、错误密钥拒绝（28 项，结果写 `outputs/backup-restore-e2e-report.json`） |
 | 用户认证（0.7.0 A18） | `auth-e2e.mjs` | 后端 3209 / 静态 5199 / CDP 9232 | `YWCS_AUTH=on` + `YWCS_ADMIN_PASSWORD` 引导；未登录写 401/读 200 → admin 登录建图发布 → 建 operator/engineer → 角色矩阵（operator 写 403、engineer 写 201、用户管理仅 admin）→ UI 401 自动弹登录框 → op1 登录、浏览器会话令牌落库且 operator 级写（搁置）通过 → 确认审计 actor=会话身份（body.by 覆盖无效）→ 注销后会话失效（10 项，结果写 `outputs/auth-e2e-report.json`） |
+| 编辑锁与协同（0.7.0 A19） | `lock-e2e.mjs` | 后端 3210 / 静态 5200 / CDP 9233 | `YWCS_AUTH=on`；operator 加锁 403 → eng1 加锁 201 → eng2 冲突 409 且回传 holder → eng2 编辑器显示软只读横幅（无接管按钮）→ 点击保存被拦截且版本不变 → admin 登录后横幅出现接管按钮并点击 → 锁持有者=admin、审计 `drawing.lock.takeover` from=eng1 → 接管后可保存（版本 +1）→ 被接管方再获取 409 → 释放后锁为空（7 项，结果写 `outputs/lock-e2e-report.json`） |
 
 > 端口固定用于复现报告中的数值；同一时间只应运行一个套件（`run-all.mjs` 已顺序执行）。`e2e.mjs` 默认占用 TCP 1883 / WS 9001 / 状态 9101，若被本机其他 Broker（如 EMQX 容器）占用，可用 `E2E_TCP_PORT` / `E2E_WS_PORT` / `E2E_STATUS_PORT` 覆盖后单独运行。
 

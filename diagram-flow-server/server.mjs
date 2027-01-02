@@ -505,6 +505,47 @@ export function createServer(options = {}) {
         return send(res, 200, result, headers);
       }
 
+      // 编辑锁：/api/drawings/:id/edit-lock（0.7.0 β；仅编辑器加锁，运行页不加锁）
+      // auth on：acquire/续期/释放限 engineer+，takeover 限 admin；auth off：匿名 holder（锁空转降级，不阻断）
+      const lockMatch = pathname.match(/^\/api\/drawings\/([^/]+)\/edit-lock$/);
+      if (lockMatch) {
+        const id = decodeURIComponent(lockMatch[1]);
+        assertSafeId(id, 'drawingId');
+        if (req.method === 'GET') {
+          return send(res, 200, await store.getEditLock(id), headers);
+        }
+        if (req.method === 'POST') {
+          if (authEnabled) {
+            requireAuth('engineer');
+            const preBody = await readBody(req);
+            if (preBody.takeover) requireAuth('admin');
+            const result = await store.acquireEditLock(id, {
+              holder: sessionUser.username,
+              role: sessionUser.role,
+              takeover: !!preBody.takeover,
+            });
+            if (result.takeoverFrom) {
+              await audit({
+                site: result.site,
+                drawingId: id,
+                action: 'drawing.lock.takeover',
+                detail: { holder: sessionUser.username, from: result.takeoverFrom.holder },
+              });
+            }
+            return send(res, result.takeoverFrom ? 200 : 201, result, headers);
+          }
+          const body = await readBody(req);
+          const holder = actorOf(req, apiToken);
+          const result = await store.acquireEditLock(id, { holder, role: null, takeover: !!body.takeover });
+          return send(res, result.takeoverFrom ? 200 : 201, result, headers);
+        }
+        if (req.method === 'DELETE') {
+          const holder = sessionUser ? sessionUser.username : actorOf(req, apiToken);
+          const result = await store.releaseEditLock(id, holder);
+          return send(res, 200, result, headers);
+        }
+      }
+
       // 历史点位：/api/drawings/:id/history
       const historyMatch = pathname.match(/^\/api\/drawings\/([^/]+)\/history$/);
       if (historyMatch) {
@@ -573,7 +614,7 @@ export function createServer(options = {}) {
     } catch (err) {
       const status = err.status || 500;
       if (status >= 500) console.error('[SERVER-ERROR]', err);
-      return send(res, status, { error: err.message || 'Internal error' }, headers);
+      return send(res, status, { error: err.message || 'Internal error', ...(err.details || {}) }, headers);
     }
   });
 }

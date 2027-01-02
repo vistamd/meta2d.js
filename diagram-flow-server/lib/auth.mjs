@@ -89,6 +89,29 @@ export function envInt(name, fallback) {
   return Number.isFinite(v) && v > 0 ? v : fallback;
 }
 
+/** 编辑锁 TTL 毫秒（默认 120s；前端心跳 30s 续期，约 4 个心跳容忍断线） */
+export function editLockTtlMs() {
+  return envInt('EDIT_LOCK_TTL_SECONDS', 120) * 1000;
+}
+
+/** 编辑锁规范化（存储层入口）；holder 必填（≤64），返回 null 表示输入不合法 */
+export function normalizeEditLock(item, now = Date.now(), ttlMs = editLockTtlMs()) {
+  if (!item || typeof item !== 'object') return null;
+  const holder = normalizeUsername(item.holder);
+  if (!holder) return null;
+  return {
+    holder,
+    role: normalizeRole(item.role) || 'operator',
+    acquiredAt: Number(item.acquiredAt) || now,
+    expiresAt: now + ttlMs,
+  };
+}
+
+/** 锁是否有效（未过期） */
+export function lockAlive(lock, now = Date.now()) {
+  return !!lock && Number(lock.expiresAt) > now;
+}
+
 /**
  * 进程内会话表：token(64 hex) -> { username, role, createdAt, expiresAt }。
  * 单实例口径（与 roadmap M4 一致）：多实例部署时改 PG 存 session 或换 JWT，本批次不实现。

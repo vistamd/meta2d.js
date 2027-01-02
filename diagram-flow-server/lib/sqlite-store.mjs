@@ -29,7 +29,7 @@ import {
   alarmStateOf,
   ALARM_EVENTS_CAP,
 } from './alarm-history.mjs';
-import { normalizeUser, normalizeRole, normalizeUsername, sanitizeUser } from './auth.mjs';
+import { normalizeUser, normalizeRole, normalizeUsername, sanitizeUser, normalizeEditLock, lockAlive, editLockTtlMs } from './auth.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -173,6 +173,13 @@ export class SqliteStore {
         created_at INTEGER NOT NULL,
         updated_by TEXT,
         updated_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS edit_locks (
+        drawing_id TEXT PRIMARY KEY REFERENCES drawings(id) ON DELETE CASCADE,
+        holder TEXT NOT NULL,
+        role TEXT,
+        acquired_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
       );
     `);
   }
@@ -771,6 +778,85 @@ export class SqliteStore {
       const del = this.db.prepare('DELETE FROM users WHERE username = ?').run(key);
       if (!del.changes) throw httpError(404, 'User not found');
       return { username: key, removed: true };
+    });
+  }
+
+  // ---- 编辑锁（edit-lock，0.7.0 β）----
+
+  lockRowToLock(r) {
+    return { holder: r.holder, role: r.role || 'operator', acquiredAt: r.acquired_at, expiresAt: r.expires_at };
+  }
+
+  async getEditLock(drawingId) {
+    const row = this.readRow(drawingId);
+    const r = this.db.prepare('SELECT * FROM edit_locks WHERE drawing_id = ?').get(drawingId);
+    const lock = r && lockAlive(this.lockRowToLock(r)) ? this.lockRowToLock(r) : null;
+    return { site: row?.site || null, lock };
+  }
+
+  async acquireEditLock(drawingId, { holder, role, takeover = false } = {}) {
+    return this.tx(() => {
+      const row = this.readRow(drawingId);
+      const site = row?.site || null;
+      const now = Date.now();
+      const norm = normalizeEditLock({ holder, role }, now, editLockTtlMs());
+      if (!norm) throw httpError(400, 'Invalid lock holder');
+      const current = this.db.prepare('SELECT * FROM edit_locks WHERE drawing_id = ?').get(drawingId);
+      const currentLock = current && lockAlive(this.lockRowToLock(current)) ? this.lockRowToLock(current) : null;
+      if (currentLock && currentLock.holder !== norm.holder) {
+        if (!takeover) {
+          const e = httpError(409, `Drawing is being edited by ${currentLock.holder}`);
+          e.details = { holder: currentLock.holder, role: currentLock.role, acquiredAt: currentLock.acquiredAt };
+          throw e;
+        }
+        const previous = { holder: currentLock.holder, role: currentLock.role };
+        this.db
+          .prepare(
+            `INSERT INTO edit_locks (drawing_id, holder, role, acquired_at, expires_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(drawing_id) DO UPDATE SET holder = excluded.holder, role = excluded.role, acquired_at = excluded.acquired_at, expires_at = excluded.expires_at`
+          )
+          .run(drawingId, norm.holder, norm.role, norm.acquiredAt, norm.expiresAt);
+        return { site, lock: norm, takeoverFrom: previous };
+      }
+      this.db
+        .prepare(
+          `INSERT INTO edit_locks (drawing_id, holder, role, acquired_at, expires_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(drawing_id) DO UPDATE SET holder = excluded.holder, role = excluded.role, acquired_at = excluded.acquired_at, expires_at = excluded.expires_at`
+        )
+        .run(drawingId, norm.holder, norm.role, norm.acquiredAt, norm.expiresAt);
+      return { site, lock: norm, takeoverFrom: null };
+    });
+  }
+
+  async renewEditLock(drawingId, holder) {
+    return this.tx(() => {
+      this.readRow(drawingId);
+      const now = Date.now();
+      const norm = normalizeEditLock({ holder }, now, editLockTtlMs());
+      if (!norm) throw httpError(400, 'Invalid lock holder');
+      const current = this.db.prepare('SELECT * FROM edit_locks WHERE drawing_id = ?').get(drawingId);
+      const currentLock = current && lockAlive(this.lockRowToLock(current)) ? this.lockRowToLock(current) : null;
+      if (!currentLock || currentLock.holder !== norm.holder) {
+        throw httpError(404, 'Edit lock not held by you');
+      }
+      this.db.prepare('UPDATE edit_locks SET expires_at = ? WHERE drawing_id = ?').run(norm.expiresAt, drawingId);
+      return { lock: { ...currentLock, expiresAt: norm.expiresAt } };
+    });
+  }
+
+  async releaseEditLock(drawingId, holder) {
+    return this.tx(() => {
+      this.readRow(drawingId);
+      const key = normalizeUsername(holder);
+      const current = this.db.prepare('SELECT * FROM edit_locks WHERE drawing_id = ?').get(drawingId);
+      const currentLock = current && lockAlive(this.lockRowToLock(current)) ? this.lockRowToLock(current) : null;
+      if (!currentLock || currentLock.holder !== key) {
+        throw httpError(404, 'Edit lock not held by you');
+      }
+      this.db.prepare('DELETE FROM edit_locks WHERE drawing_id = ?').run(drawingId);
+      return { released: true };
     });
   }
 
