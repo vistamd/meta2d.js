@@ -7,6 +7,8 @@
 ## [0.7.0] - 2027-01-02
 
 > α 批次（M1 用户体系与强认证）；β 批次（M2 编辑锁 / Presence）；β2 批次（M3 保存冲突增强 / 用户管理与改密前端 UI）；γ 批次 M4 多实例 / M5 遗留项排后续。
+>
+> **交付口径：单实例**。客户无多实例要求，本版按单后端进程交付与验证（`file` / `sqlite` / `postgres` 任一驱动单实例运行）；多实例（多进程 + 负载均衡）因登录会话为进程内存储会登录态漂移，本版不支持，排后续版本。
 
 ### 新增（M1 用户体系与强认证）
 - **用户表三驱动持久化**：`users` 存储（file `data/users.json` / sqlite `users` 表 / pg `users` 表同契约：username 唯一主键、passwordHash、role、createdAt/createdBy），方法 `listUsers / getUserByUsername / createUser / updateUserPassword / updateUserRole / deleteUser / getUserAuth`（登录版含哈希，不越出存储层），纳入三驱动契约单测。
@@ -39,6 +41,7 @@
 - **打开图纸后 1s 内保存会把图元重复写出一份**：`meta2d.open()` 将 `this.data.pens` 的置空放在 `setTimeout(..., 1000)`，而 `getData()` 又在克隆的 `this.data` 上继续 push `penMap`，打开后 1 秒窗口内 `getData()` 返回「旧数据 + 实时数据」双份图元。现 `getData()` 先清空 `data.pens` 再灌入 `penMap`（`penMap` 为实时最新数据），并在冲突 e2e A20-3 中加回归断言。
 
 ### 其他
+- **部署口径（单实例交付）**：0.7.0 按单个后端进程交付与验证（`file` / `sqlite` / `postgres` 单实例运行，进程支持 SIGINT/SIGTERM 优雅关闭）；登录会话为进程内存储，多实例（多进程 + 负载均衡）会出现登录态漂移（401），本版不支持，M4 多实例会话共享与 M5 遗留两项排后续版本。操作手册 2.3 / 4.6 / 已知限制与验收清单 E 组同步标注。
 - **仓库行尾归一化为 LF**：新增 `.gitattributes`（`* text=auto eol=lf`，`*.bat` / `*.cmd` 预留 CRLF），42 个 CRLF + 4 个混合行尾文本文件统一转 LF。纯行尾改动、无逻辑变更（`git diff --ignore-cr-at-eol` 仅剩 `.gitattributes`），消除 Windows 检出产生的「仅行尾符」diff 噪声。
 
 ### 验证
