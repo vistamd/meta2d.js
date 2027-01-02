@@ -6,7 +6,7 @@
 
 ## [0.7.0] - 2027-01-02
 
-> α 批次（M1 用户体系与强认证）；β 批次（M2 编辑锁 / Presence）；M3 冲突增强、γ 批次 M4 多实例 / M5 遗留项排后续。
+> α 批次（M1 用户体系与强认证）；β 批次（M2 编辑锁 / Presence）；β2 批次（M3 保存冲突增强 / 用户管理与改密前端 UI）；γ 批次 M4 多实例 / M5 遗留项排后续。
 
 ### 新增（M1 用户体系与强认证）
 - **用户表三驱动持久化**：`users` 存储（file `data/users.json` / sqlite `users` 表 / pg `users` 表同契约：username 唯一主键、passwordHash、role、createdAt/createdBy），方法 `listUsers / getUserByUsername / createUser / updateUserPassword / updateUserRole / deleteUser / getUserAuth`（登录版含哈希，不越出存储层），纳入三驱动契约单测。
@@ -23,6 +23,21 @@
 - **前端编辑锁**：新增 `services/editLock.ts`（获取 / 30s 心跳续期 / 页面卸载 `keepalive` 释放 / 接管）；`Header.vue` 编辑器打开服务端图纸自动加锁，他人持锁显示横幅并**软只读**（拦截「保存到服务端」「发布当前版本」并提示）；`admin` 显示「接管编辑」按钮。核心画布无全局只读 API，真正防覆盖写仍由 `baseVersion` 乐观锁兜底。
 - **文档**：操作手册新增 4.11「编辑锁与协同」；验收清单新增 D9。
 
+### 新增（M3 保存冲突增强，β2 批次）
+- **409 冲突差异摘要**：`baseVersion` 过期时保存接口返回 409，响应体带 `serverVersion`、`baseVersion` 与 `diff`——按 pen id 对比**服务端当前版相对用户基线版**的图元/连线增删改计数及样例（每类最多 5 个），回答「服务端在你之后改了什么」。差异计算抽为纯函数 `diagram-flow-server/lib/drawing-diff.mjs`（`summarizeDrawingDiff(newer, older)`），三驱动（file / sqlite / postgres）同契约。
+- **连线判定口径**：`isLinePen` 仅按 `pen.type`（`line / polyline / curve / bezier / orthogonal / mind`）判定，不依赖运行态才有的 `anchors` 字段；摘要两侧均为服务端已落库数据，避免浏览器运行态派生字段把未改图元误判为「修改」。
+- **强制覆盖**：`PUT /api/drawings/:id` 支持 `{ force: true }` 越过 `baseVersion` 校验，实际覆盖时返回 `overwrittenVersion` 并写审计 `drawing.save.overwrite`（detail 含 `overwrittenVersion / baseVersion / version`）；正常保存仍写 `drawing.update`。路由权限不变（`engineer+`，`operator` 403）。
+- **前端冲突弹窗**：`services/http.ts` 新增 `ApiError`（保留 `status` / `body`），`updateRemoteDrawing` 支持 `force`；保存遇 409 弹出冲突弹窗，展示服务端版本与差异摘要，提供「拉取最新（放弃我的改动）」与「以我的版本覆盖」两个动作。
+- **文档**：操作手册新增 4.12「保存冲突处理」；验收清单新增 D10；e2e README 新增 A20。
+
+### 新增（用户管理与改密前端 UI，β2 批次）
+- **账户弹窗**：顶栏新增账户入口（`account-btn`）：未登录打开登录框，已登录打开账户弹窗（`AccountDialog.vue`）。所有角色可自助改密（≥6 位、二次确认一致）；`admin` 额外可见「用户管理」区：列表、新建（用户名/初始密码/角色）、改角色、重置密码、删除（二次确认），删除最后一个 admin 被服务端 409 拦截并原样提示。
+- **服务封装**：新增 `services/users.ts`（`listUsers / createUser / deleteUser / updateUserRole / setUserPassword`）；`services/auth.ts` 导出全局 `loginDialogVisible / accountDialogVisible / openLoginDialog() / openAccountDialog()`，`LoginDialog.vue` 改用共享开关，`App.vue` 统一挂载两个弹窗；运行页报警条操作员入口已登录时改为打开账户弹窗。
+- **文档**：操作手册新增 4.13「账户与用户管理界面」；验收清单新增 D11；e2e README 新增 A21。
+
+### 修复
+- **打开图纸后 1s 内保存会把图元重复写出一份**：`meta2d.open()` 将 `this.data.pens` 的置空放在 `setTimeout(..., 1000)`，而 `getData()` 又在克隆的 `this.data` 上继续 push `penMap`，打开后 1 秒窗口内 `getData()` 返回「旧数据 + 实时数据」双份图元。现 `getData()` 先清空 `data.pens` 再灌入 `penMap`（`penMap` 为实时最新数据），并在冲突 e2e A20-3 中加回归断言。
+
 ### 其他
 - **仓库行尾归一化为 LF**：新增 `.gitattributes`（`* text=auto eol=lf`，`*.bat` / `*.cmd` 预留 CRLF），42 个 CRLF + 4 个混合行尾文本文件统一转 LF。纯行尾改动、无逻辑变更（`git diff --ignore-cr-at-eol` 仅剩 `.gitattributes`），消除 Windows 检出产生的「仅行尾符」diff 噪声。
 
@@ -31,6 +46,9 @@
 - 服务端单测新增 `edit-lock.test.mjs`：规范化/TTL 判定、三驱动 `edit_locks` 契约（获取/冲突/续期/过期/释放/接管）、HTTP 角色矩阵 + 409 holder + 接管审计 + auth off 匿名兼容，含 PostgreSQL 实库。
 - E2E 新增 `auth-e2e.mjs`（A18，纳入默认回归）：UI 401 自动弹窗 → op1 登录 → 历史归档写通 → 角色矩阵 → 审计 actor → 注销失效；`YWCS_ADMIN_PASSWORD` 引导与默认密码拒绝。
 - E2E 新增 `lock-e2e.mjs`（A19，纳入默认回归）：eng1 加锁 → eng2 编辑器横幅 + 保存被拦截（版本不变）→ admin UI 接管 + 审计 → 接管后保存恢复 → 被接管方 409 → 释放后锁为空。
+- 服务端单测新增 `save-conflict.test.mjs`（6 项）：`summarizeDrawingDiff` 纯函数（键序无关、样例上限、`isLinePen`）、三驱动 409 摘要/force 覆盖/匹配时不记覆盖/legacy 调用、HTTP 409 摘要与 operator 403、覆盖审计 `drawing.save.overwrite`。
+- E2E 新增 `conflict-e2e.mjs`（A20，纳入默认回归，8 项）：准备 v1/v2 → API 409 摘要 → eng1 打开 v2（`getData()` 图元不重复）→ 他端推进 v3 → 保存弹冲突窗（serverVersion=v3 + 摘要 图元 1/1/0、连线 1/0/0）→ 强制覆盖 v3→v4 + 审计 → 再冲突选「拉取最新」版本保持 v5。
+- E2E 新增 `users-e2e.mjs`（A21，纳入默认回归，8 项）：admin 账户弹窗 → UI 新建/改角色/重置密码 → operator 视角无用户管理区 → UI 删除用户 → 删除最后 admin 被 409 拦截 → 自助改密。
 - 版本 0.7.0（VERSION + 三包）。
 - 行尾归一化：索引 eol 分布 `i/lf 433 / i/-text 34 / i/none 7`（CRLF 与 mixed 均为 0）；归一化前后树级 `--ignore-cr-at-eol` 差异仅 `.gitattributes`；`node scripts/version.mjs check` PASS。
 

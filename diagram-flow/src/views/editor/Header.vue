@@ -182,6 +182,10 @@
           </t-dropdown-item>
         </t-dropdown-menu>
       </t-dropdown>
+      <a class="app mr-12" data-testid="account-btn" @click="onAccountClick">
+        <span v-if="currentUser">👤 {{ currentUser.username }}（{{ ROLE_LABEL[currentUser.role] }}）</span>
+        <span v-else>👤 {{ $t('登录') }}</span>
+      </a>
       <a class="app mr-12" @click="aboutVisible = true">
         <InfoCircleIcon />
         {{ $t('关于') }}
@@ -281,6 +285,48 @@
       </div>
     </div>
   </t-dialog>
+
+  <!-- 保存冲突（0.7.0-β2 M3）：409 响应带 serverVersion + 差异摘要 -->
+  <t-dialog
+    v-model:visible="conflict.visible"
+    header="保存冲突"
+    :footer="false"
+    :close-on-overlay-click="false"
+    width="520px"
+  >
+    <div class="conflict-body" data-testid="conflict-dialog">
+      <p class="conflict-lead">
+        该图纸在服务端已更新到 <b data-testid="conflict-server-version">v{{ conflict.serverVersion }}</b>，你基于
+        <b>v{{ conflict.baseVersion }}</b> 的保存被拒绝，当前改动尚未写入。
+      </p>
+      <div v-if="conflict.diff" class="conflict-diff" data-testid="conflict-diff">
+        <div class="conflict-diff-title">服务端在你基于的 v{{ conflict.baseVersion }} 之后有以下改动：</div>
+        <div>图元：新增 {{ conflict.diff.nodes.added }}，修改 {{ conflict.diff.nodes.modified }}，删除 {{ conflict.diff.nodes.removed }}</div>
+        <div>连线：新增 {{ conflict.diff.lines.added }}，修改 {{ conflict.diff.lines.modified }}，删除 {{ conflict.diff.lines.removed }}</div>
+      </div>
+      <div class="conflict-actions">
+        <t-button
+          variant="outline"
+          :loading="conflict.busy === 'reload'"
+          data-testid="conflict-reload"
+          @click="onConflictReload"
+        >
+          拉取最新（放弃我的改动）
+        </t-button>
+        <t-button
+          theme="danger"
+          :loading="conflict.busy === 'overwrite'"
+          data-testid="conflict-overwrite"
+          @click="onConflictOverwrite"
+        >
+          以我的版本覆盖
+        </t-button>
+      </div>
+      <div class="conflict-hint">
+        「以我的版本覆盖」将丢弃服务端 v{{ conflict.serverVersion }} 相对 v{{ conflict.baseVersion }} 的上述改动，以你的版本生成新版本并写入审计（drawing.save.overwrite）。
+      </div>
+    </div>
+  </t-dialog>
 </template>
 
 <script lang="ts" setup>
@@ -300,7 +346,9 @@ import {
   releaseRemoteDrawing,
   saveRemoteCredentials,
   loadDrawingWithCredentials,
+  type DrawingDiffSummary,
 } from '../../services/storage/remote';
+import { currentUser, ROLE_LABEL, openAccountDialog, openLoginDialog } from '../../services/auth';
 import { sanitizeDrawing, extractCredentials } from '../../services/sanitize';
 import { editLockState, acquireFor, releaseFor, takeoverFor, canTakeover } from '../../services/editLock';
 import { readFile } from '../../services/file';
@@ -314,6 +362,23 @@ const appBuild = __APP_BUILD__;
 const baseUrl = import.meta.env.BASE_URL;
 const aboutVisible = ref(false);
 const shortcutsVisible = ref(false);
+
+/** 顶栏账户入口：未登录 → 登录弹窗；已登录 → 账户弹窗（改密 / 用户管理） */
+const onAccountClick = () => {
+  if (currentUser.value) openAccountDialog();
+  else openLoginDialog();
+};
+
+// ---- 保存冲突状态（0.7.0-β2 M3）----
+const conflict = reactive({
+  visible: false,
+  serverVersion: 0,
+  baseVersion: 0,
+  diff: null as DrawingDiffSummary | null,
+  busy: '' as '' | 'reload' | 'overwrite',
+});
+/** 冲突弹窗待决策的本地改动（覆盖 / 拉取时使用） */
+let pendingConflict: { id: string; data: any; raw: any; removed: any[]; version?: number } | null = null;
 const shortcutGroups = {
   file: [
     { label: '保存', keys: 'Ctrl + S' },
@@ -677,6 +742,20 @@ const download = () => {
   }
 };
 
+/** 保存成功后的统一收尾：同步凭据、刷新路由版本、提示 */
+const finishRemoteSave = async (res: any, raw: any, removed: any[], overwritten = false) => {
+  await syncCredentials(res.id, raw);
+  await router.replace({
+    path: route.path,
+    query: { drawingId: res.id, version: String(res.version) },
+  });
+  const pruned = res.prunedCredentials?.length ? `，已清理 ${res.prunedCredentials.length} 项失效凭据` : '';
+  const over = overwritten && res.overwrittenVersion !== undefined ? `（已覆盖服务端 v${res.overwrittenVersion}）` : '';
+  MessagePlugin.success(
+    `已保存到服务端 v${res.version}${over}${removed.length ? `，凭据已独立存储（脱敏 ${removed.length} 处）` : ''}${pruned}`
+  );
+};
+
 /** 保存到后端图纸库，凭据分离到独立凭据库 */
 const saveRemote = async () => {
   if (!meta2d) {
@@ -696,17 +775,51 @@ const saveRemote = async () => {
     const res = id
       ? await updateRemoteDrawing(id, data, version)
       : await createRemoteDrawing(filename.value, data);
-    await syncCredentials(res.id, raw);
-    await router.replace({
-      path: route.path,
-      query: { drawingId: res.id, version: String(res.version) },
-    });
-    const pruned = res.prunedCredentials?.length ? `，已清理 ${res.prunedCredentials.length} 项失效凭据` : '';
-    MessagePlugin.success(
-      `已保存到服务端 v${res.version}${removed.length ? `，凭据已独立存储（脱敏 ${removed.length} 处）` : ''}${pruned}`
-    );
+    await finishRemoteSave(res, raw, removed);
   } catch (err: any) {
+    // 0.7.0-β2 M3：baseVersion 过期（409）→ 弹出冲突决策（拉取最新 / 以我的版本覆盖）
+    const id = route.query.drawingId as string | undefined;
+    if (err?.status === 409 && id && err?.body?.serverVersion !== undefined) {
+      pendingConflict = { id, data, raw, removed, version: route.query.version ? Number(route.query.version) : undefined };
+      conflict.serverVersion = Number(err.body.serverVersion);
+      conflict.baseVersion = Number(err.body.baseVersion ?? pendingConflict.version ?? 0);
+      conflict.diff = (err.body.diff as DrawingDiffSummary) || null;
+      conflict.visible = true;
+      return;
+    }
     MessagePlugin.error('服务端保存失败：' + err.message);
+  }
+};
+
+/** 冲突处置一：拉取服务端最新版本，放弃本地未保存改动 */
+const onConflictReload = async () => {
+  const pending = pendingConflict;
+  if (!pending || conflict.busy) return;
+  conflict.busy = 'reload';
+  try {
+    conflict.visible = false;
+    pendingConflict = null;
+    await openRemoteDrawing(pending.id);
+    MessagePlugin.success('已拉取服务端最新版本，本地未保存改动已放弃');
+  } finally {
+    conflict.busy = '';
+  }
+};
+
+/** 冲突处置二：以我的版本强制覆盖（服务端写 drawing.save.overwrite 审计） */
+const onConflictOverwrite = async () => {
+  const pending = pendingConflict;
+  if (!pending || conflict.busy) return;
+  conflict.busy = 'overwrite';
+  try {
+    const res = await updateRemoteDrawing(pending.id, pending.data, pending.version, '', { force: true });
+    conflict.visible = false;
+    pendingConflict = null;
+    await finishRemoteSave(res, pending.raw, pending.removed, true);
+  } catch (err: any) {
+    MessagePlugin.error('覆盖保存失败：' + err.message);
+  } finally {
+    conflict.busy = '';
   }
 };
 
@@ -853,6 +966,40 @@ function changeLanguage(v) {
   .lock-text {
     flex: 1;
   }
+}
+.conflict-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-size: 13px;
+}
+.conflict-lead {
+  margin: 0;
+  line-height: 1.6;
+}
+.conflict-diff {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 12px;
+  border-radius: 4px;
+  background: var(--td-bg-color-secondarycontainer, #f3f3f3);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.conflict-diff-title {
+  color: var(--td-text-color-secondary, #666);
+  font-size: 12px;
+}
+.conflict-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.conflict-hint {
+  color: var(--td-text-color-placeholder, #999);
+  font-size: 12px;
+  line-height: 1.5;
 }
 .app-header {
   display: grid;

@@ -41,9 +41,16 @@
  */
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { MessagePlugin } from 'tdesign-vue-next';
-import { currentUser, ROLE_LABEL, login, logout, fetchMe, onUnauthorized } from '../services/auth';
+import {
+  currentUser,
+  ROLE_LABEL,
+  login,
+  logout,
+  fetchMe,
+  onUnauthorized,
+  loginDialogVisible as visible,
+} from '../services/auth';
 
-const visible = ref(false);
 const username = ref('');
 const password = ref('');
 const error = ref('');

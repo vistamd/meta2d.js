@@ -187,7 +187,7 @@ import {
   type AlarmLevel,
   type AlarmShelve,
 } from '../../../services/alarms';
-import { currentUser, ROLE_LABEL } from '../../../services/auth';
+import { currentUser, ROLE_LABEL, openAccountDialog } from '../../../services/auth';
 
 const props = defineProps<{ drawingId?: string | null }>();
 
@@ -221,6 +221,11 @@ const operatorVisible = ref(false);
 const operatorInput = ref('');
 const sessionUser = currentUser;
 function openOperator() {
+  // 0.7.0-β2：已登录时不改身份，点击进入账户弹窗（自助改密）
+  if (sessionUser.value) {
+    openAccountDialog();
+    return;
+  }
   operatorInput.value = operatorName.value;
   operatorVisible.value = true;
 }

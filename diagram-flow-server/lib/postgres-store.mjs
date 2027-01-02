@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { sanitizeDrawing } from './sanitize.mjs';
+import { summarizeDrawingDiff } from './drawing-diff.mjs';
 import {
   resolveCredentialCipher,
   decodeCredential,
@@ -460,9 +461,31 @@ export class PostgresStore {
     return this.withTx(async (client) => {
       const row = await this.readRow(client, id, opts.site, true);
       const current = Number(row.current_version);
-      if (baseVersion !== null && baseVersion !== undefined && Number(baseVersion) !== current) {
-        throw httpError(409, `Version conflict: current=${current}, base=${baseVersion}`);
+      const baseVer = baseVersion !== null && baseVersion !== undefined ? Number(baseVersion) : null;
+      const mismatch = baseVer !== null && baseVer !== current;
+      if (mismatch && !opts.force) {
+        const { rows: curRows } = await client.query(
+          'SELECT data FROM drawing_versions WHERE drawing_id = $1 AND version = $2',
+          [id, current]
+        );
+        const raw = curRows[0]?.data;
+        const serverData = typeof raw === 'string' ? JSON.parse(raw) : raw || {};
+        let baseData = null;
+        if (baseVer !== null) {
+          const { rows: baseRows } = await client.query(
+            'SELECT data FROM drawing_versions WHERE drawing_id = $1 AND version = $2',
+            [id, baseVer]
+          );
+          const braw = baseRows[0]?.data;
+          baseData = typeof braw === 'string' ? JSON.parse(braw) : braw || null;
+        }
+        throw httpError(409, `Version conflict: current=${current}, base=${baseVersion}`, {
+          serverVersion: current,
+          baseVersion: baseVer,
+          diff: baseData ? summarizeDrawingDiff(serverData, baseData) : null,
+        });
       }
+      const overwrittenVersion = mismatch && opts.force ? current : undefined;
       const { data, removed } = sanitizeDrawing(rawData);
       const now = Date.now();
       const version = current + 1;
@@ -485,6 +508,7 @@ export class PostgresStore {
         updatedAt: now,
         strippedFields: removed.length,
         prunedCredentials,
+        ...(overwrittenVersion !== undefined ? { overwrittenVersion } : {}),
       };
     });
   }

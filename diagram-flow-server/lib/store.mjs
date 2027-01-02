@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { sanitizeDrawing } from './sanitize.mjs';
+import { summarizeDrawingDiff } from './drawing-diff.mjs';
 import {
   resolveCredentialCipher,
   encodeCredential,
@@ -39,9 +40,10 @@ export function assertSafeId(id, label = 'id') {
   return id;
 }
 
-export function httpError(status, message) {
+export function httpError(status, message, details) {
   const err = new Error(message);
   err.status = status;
+  if (details !== undefined) err.details = details;
   return err;
 }
 
@@ -344,9 +346,18 @@ export class DrawingStore {
     return this.withLock(id, async () => {
       const rec = await this.readRecord(id);
       this.assertSite(rec, opts.site);
-      if (baseVersion !== null && baseVersion !== undefined && Number(baseVersion) !== rec.currentVersion) {
-        throw httpError(409, `Version conflict: current=${rec.currentVersion}, base=${baseVersion}`);
+      const baseVer = baseVersion !== null && baseVersion !== undefined ? Number(baseVersion) : null;
+      const mismatch = baseVer !== null && baseVer !== rec.currentVersion;
+      if (mismatch && !opts.force) {
+        const current = rec.versions.find((v) => v.version === rec.currentVersion) || rec.versions[rec.versions.length - 1];
+        const baseEntry = rec.versions.find((v) => v.version === baseVer);
+        throw httpError(409, `Version conflict: current=${rec.currentVersion}, base=${baseVersion}`, {
+          serverVersion: rec.currentVersion,
+          baseVersion: baseVer,
+          diff: baseEntry ? summarizeDrawingDiff(current?.data ?? {}, baseEntry.data) : null,
+        });
       }
+      const overwrittenVersion = mismatch && opts.force ? rec.currentVersion : undefined;
       const { data, removed } = sanitizeDrawing(rawData);
       const now = Date.now();
       const version = rec.currentVersion + 1;
@@ -364,6 +375,7 @@ export class DrawingStore {
         updatedAt: now,
         strippedFields: removed.length,
         prunedCredentials,
+        ...(overwrittenVersion !== undefined ? { overwrittenVersion } : {}),
       };
     });
   }

@@ -12,7 +12,7 @@
 
 ```bash
 cd e2e
-npm test                 # 默认功能套件：e2e / delivery-e2e / link-e2e / hot-update-e2e / store-e2e / silent-e2e（约 55s）
+npm test                 # 默认功能套件：e2e / delivery-e2e / link-e2e / hot-update-e2e / store-e2e / silent-e2e / usability-e2e / alarm-e2e / auth-e2e / lock-e2e / conflict-e2e / users-e2e
 npm run test:store       # SQLite 驱动 + 多站点 + 审计 + 凭据清理 + 凭据静态加密 + 重启持久化（20 项，约 1s）
 npm run test:silent      # 真实 MQTT 单点位静默区分（约 10s）
 npm run stress           # 50 图 × 200 点位压测（file 驱动，约 20s）
@@ -46,6 +46,8 @@ node run-all.mjs hot-update-e2e stress   # 只跑指定套件，可任意组合�
 | 备份恢复演练（P0-2） | `backup-restore-e2e.mjs` | 后端 3121/3122/3123 / TCP 18841 / Docker PG 5600 | 三驱动写入 2 站点 2 图纸 3 版本 + 2 条密文凭据 + 7 条审计 → 备份（`$DATA_DIR` 冷备 / `pg_dump -n <schema>`）→ 清空/DROP SCHEMA → 恢复 → 快照与密文字节一致、凭据解密联调、错误密钥拒绝（28 项，结果写 `outputs/backup-restore-e2e-report.json`） |
 | 用户认证（0.7.0 A18） | `auth-e2e.mjs` | 后端 3209 / 静态 5199 / CDP 9232 | `YWCS_AUTH=on` + `YWCS_ADMIN_PASSWORD` 引导；未登录写 401/读 200 → admin 登录建图发布 → 建 operator/engineer → 角色矩阵（operator 写 403、engineer 写 201、用户管理仅 admin）→ UI 401 自动弹登录框 → op1 登录、浏览器会话令牌落库且 operator 级写（搁置）通过 → 确认审计 actor=会话身份（body.by 覆盖无效）→ 注销后会话失效（10 项，结果写 `outputs/auth-e2e-report.json`） |
 | 编辑锁与协同（0.7.0 A19） | `lock-e2e.mjs` | 后端 3210 / 静态 5200 / CDP 9233 | `YWCS_AUTH=on`；operator 加锁 403 → eng1 加锁 201 → eng2 冲突 409 且回传 holder → eng2 编辑器显示软只读横幅（无接管按钮）→ 点击保存被拦截且版本不变 → admin 登录后横幅出现接管按钮并点击 → 锁持有者=admin、审计 `drawing.lock.takeover` from=eng1 → 接管后可保存（版本 +1）→ 被接管方再获取 409 → 释放后锁为空（7 项，结果写 `outputs/lock-e2e-report.json`） |
+| 保存冲突增强（0.7.0 A20） | `conflict-e2e.mjs` | 后端 3211 / 静态 5201 / CDP 9234 | file 驱动 + `YWCS_AUTH=on`；v1 创建 / v2 保存 → API 以 baseVersion=1 保存得 409（serverVersion=2，diff：图元 新增2/删除1，连线 新增1）→ eng1 打开编辑器加载 v2（`getData()` 图元不重复，防回归）→ 他端保存 v3 → 浏览器点保存弹冲突弹窗（serverVersion=v3，摘要为服务端 v3 相对基线 v2：图元 新增1/修改1/删除0，连线 新增1/修改0/删除0）→ 选「以我的版本覆盖」版本 v3→v4 且审计 `drawing.save.overwrite`（actor=eng1，overwrittenVersion=3）→ 再冲突选「拉取最新」版本保持 v5、路由同步 version=5、无新覆盖审计（8 项，结果写 `outputs/conflict-e2e-report.json`） |
+| 用户管理与改密 UI（0.7.0 A21） | `users-e2e.mjs` | 后端 3212 / 静态 5202 / CDP 9235 | file 驱动 + `YWCS_AUTH=on`；admin 顶栏账户入口打开账户弹窗（显示当前用户，含用户管理区）→ UI 新建 ui-op（默认 operator）→ UI 改角色为 engineer（t-select）→ UI 重置密码（新密码登录 200、旧密码 401）→ operator 视角有自助改密、无用户管理区 → UI 删除 ui-op（行消失、登录 401）→ 删除最后一个 admin 被 409 拦截并提示 last admin → 自助改密（新密码 200、旧密码 401）（8 项，结果写 `outputs/users-e2e-report.json`） |
 
 > 端口固定用于复现报告中的数值；同一时间只应运行一个套件（`run-all.mjs` 已顺序执行）。`e2e.mjs` 默认占用 TCP 1883 / WS 9001 / 状态 9101，若被本机其他 Broker（如 EMQX 容器）占用，可用 `E2E_TCP_PORT` / `E2E_WS_PORT` / `E2E_STATUS_PORT` 覆盖后单独运行。
 

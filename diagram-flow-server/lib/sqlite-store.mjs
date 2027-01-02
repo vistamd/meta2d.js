@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { sanitizeDrawing } from './sanitize.mjs';
+import { summarizeDrawingDiff } from './drawing-diff.mjs';
 import {
   resolveCredentialCipher,
   encodeCredential,
@@ -348,9 +349,23 @@ export class SqliteStore {
   async update(id, rawData, baseVersion = null, note = '', opts = {}) {
     return this.tx(() => {
       const row = this.readRow(id, opts.site);
-      if (baseVersion !== null && baseVersion !== undefined && Number(baseVersion) !== row.current_version) {
-        throw httpError(409, `Version conflict: current=${row.current_version}, base=${baseVersion}`);
+      const baseVer = baseVersion !== null && baseVersion !== undefined ? Number(baseVersion) : null;
+      const mismatch = baseVer !== null && baseVer !== row.current_version;
+      if (mismatch && !opts.force) {
+        const cur = this.db
+          .prepare('SELECT data FROM drawing_versions WHERE drawing_id = ? AND version = ?')
+          .get(id, row.current_version);
+        const baseEntry = baseVer !== null
+          ? this.db.prepare('SELECT data FROM drawing_versions WHERE drawing_id = ? AND version = ?').get(id, baseVer)
+          : null;
+        const serverData = cur?.data ? JSON.parse(cur.data) : {};
+        throw httpError(409, `Version conflict: current=${row.current_version}, base=${baseVersion}`, {
+          serverVersion: row.current_version,
+          baseVersion: baseVer,
+          diff: baseEntry?.data ? summarizeDrawingDiff(serverData, JSON.parse(baseEntry.data)) : null,
+        });
       }
+      const overwrittenVersion = mismatch && opts.force ? row.current_version : undefined;
       const { data, removed } = sanitizeDrawing(rawData);
       const now = Date.now();
       const version = row.current_version + 1;
@@ -371,6 +386,7 @@ export class SqliteStore {
         updatedAt: now,
         strippedFields: removed.length,
         prunedCredentials,
+        ...(overwrittenVersion !== undefined ? { overwrittenVersion } : {}),
       };
     });
   }

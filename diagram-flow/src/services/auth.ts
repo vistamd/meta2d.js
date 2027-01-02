@@ -39,6 +39,27 @@ function readCachedUser(): AuthUser | null {
 /** 当前登录用户（响应式；缓存值预热，/api/auth/me 校验后刷新） */
 export const currentUser = ref<AuthUser | null>(readCachedUser());
 
+// ---- 全局弹窗开关（LoginDialog / AccountDialog 共享，0.7.0-β2）----
+
+/** 登录弹窗可见性（401 自动弹出，也可由「登录」入口手动打开） */
+export const loginDialogVisible = ref(false);
+/** 账户弹窗可见性（自助改密 + admin 用户管理） */
+export const accountDialogVisible = ref(false);
+
+/** 打开登录弹窗 */
+export function openLoginDialog(): void {
+  loginDialogVisible.value = true;
+}
+
+/** 打开账户弹窗；未登录时退化为打开登录弹窗 */
+export function openAccountDialog(): void {
+  if (!currentUser.value) {
+    loginDialogVisible.value = true;
+    return;
+  }
+  accountDialogVisible.value = true;
+}
+
 export function getToken(): string | null {
   return localStorage.getItem(TOKEN_KEY) || null;
 }

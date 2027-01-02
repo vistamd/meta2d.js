@@ -584,15 +584,21 @@ export function createServer(options = {}) {
         if (req.method === 'PUT') {
           requireAuth('engineer');
           const body = await readBody(req);
-          const updated = await store.update(id, body.data, body.baseVersion, body.note, { site });
+          // force=true：忽略 baseVersion 不一致强制覆盖（0.7.0 M3），仅在实际覆盖更高版本时写 overwrite 审计
+          const force = body.force === true;
+          const updated = await store.update(id, body.data, body.baseVersion, body.note, { site, force });
+          const overwritten = updated.overwrittenVersion !== undefined;
           await audit({
             site: updated.site,
             drawingId: id,
-            action: 'drawing.update',
+            action: overwritten ? 'drawing.save.overwrite' : 'drawing.update',
             detail: {
               version: updated.version,
               strippedFields: updated.strippedFields,
               prunedCredentials: updated.prunedCredentials || [],
+              ...(overwritten
+                ? { overwrittenVersion: updated.overwrittenVersion, baseVersion: body.baseVersion ?? null }
+                : {}),
             },
           });
           return send(res, 200, updated, headers);

@@ -21,7 +21,9 @@
     "test:precheck": "node acceptance-precheck.mjs",
     "test:c3": "node c3-brand-check.mjs",
     "test:usability": "node usability-e2e.mjs",
-    "test:alarm": "node alarm-e2e.mjs"
+    "test:alarm": "node alarm-e2e.mjs",
+    "test:conflict": "node conflict-e2e.mjs",
+    "test:users": "node users-e2e.mjs"
   },
   "dependencies": {
     "aedes": "^0.51.3",

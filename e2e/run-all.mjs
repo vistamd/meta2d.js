@@ -15,8 +15,8 @@ if (!fs.existsSync(path.join(distDir, 'index.html'))) {
   process.exit(1);
 }
 
-const ALL_SUITES = ['e2e', 'delivery-e2e', 'link-e2e', 'hot-update-e2e', 'store-e2e', 'silent-e2e', 'usability-e2e', 'alarm-e2e', 'auth-e2e', 'lock-e2e', 'stress'];
-const DEFAULT_SUITES = ['e2e', 'delivery-e2e', 'link-e2e', 'hot-update-e2e', 'store-e2e', 'silent-e2e', 'usability-e2e', 'alarm-e2e', 'auth-e2e', 'lock-e2e'];
+const ALL_SUITES = ['e2e', 'delivery-e2e', 'link-e2e', 'hot-update-e2e', 'store-e2e', 'silent-e2e', 'usability-e2e', 'alarm-e2e', 'auth-e2e', 'lock-e2e', 'conflict-e2e', 'users-e2e', 'stress'];
+const DEFAULT_SUITES = ['e2e', 'delivery-e2e', 'link-e2e', 'hot-update-e2e', 'store-e2e', 'silent-e2e', 'usability-e2e', 'alarm-e2e', 'auth-e2e', 'lock-e2e', 'conflict-e2e', 'users-e2e'];
 const names = process.argv.slice(2).filter((a) => !a.startsWith('-'));
 const suites = names.length
   ? names.flatMap((n) => (n === 'all' ? ALL_SUITES : [n]))

@@ -15,9 +15,10 @@ const SCRYPT_R = 8;
 const SCRYPT_P = 1;
 const SCRYPT_KEYLEN = 64;
 
-export function httpError(status, message) {
+export function httpError(status, message, details) {
   const err = new Error(message);
   err.status = status;
+  if (details !== undefined) err.details = details;
   return err;
 }
 

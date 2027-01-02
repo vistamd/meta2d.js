@@ -5,6 +5,7 @@
  */
 import { injectCredentials } from '../sanitize';
 import { authHeaders, notifyUnauthorized } from '../auth';
+import { ApiError } from '../http';
 
 // 默认随 VITE_BASE_PATH 走同源子路径（如 /hmi/api）；VITE_DRAWING_API 可显式覆盖（含跨域后端）
 const API_BASE = String(
@@ -60,8 +61,16 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   } catch {
     body = { error: text };
   }
-  if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+  if (!res.ok) throw new ApiError(body.error || `HTTP ${res.status}`, res.status, body);
   return body as T;
+}
+
+/** 保存冲突差异摘要（0.7.0 M3）：服务端当前版相对用户基线版的图元增删改计数 */
+export interface DrawingDiffSummary {
+  nodes: { added: number; removed: number; modified: number };
+  lines: { added: number; removed: number; modified: number };
+  totals: { added: number; removed: number; modified: number };
+  samples?: Record<string, string[]>;
 }
 
 export function listRemoteDrawings(site?: string): Promise<{ items: RemoteDrawingMeta[] }> {
@@ -95,16 +104,19 @@ export function createRemoteDrawing(name: string, data: any, note = '', site?: s
 export function updateRemoteDrawing(
   id: string,
   data: any,
-  baseVersion: number,
-  note = ''
+  baseVersion: number | undefined,
+  note = '',
+  opts: { force?: boolean } = {}
 ): Promise<{
   id: string; name: string; version: number; updatedAt: number; strippedFields: number;
   /** 保存后服务端清理的失效数据源凭据（不再被当前版/发布版引用） */
   prunedCredentials?: string[];
+  /** 仅 force 覆盖更高版本时返回：被覆盖的服务端版本号 */
+  overwrittenVersion?: number;
 }> {
   return request(`/api/drawings/${encodeURIComponent(id)}`, {
     method: 'PUT',
-    body: JSON.stringify({ data, baseVersion, note }),
+    body: JSON.stringify({ data, baseVersion, note, ...(opts.force ? { force: true } : {}) }),
   });
 }
 

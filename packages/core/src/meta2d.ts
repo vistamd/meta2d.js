@@ -1947,6 +1947,9 @@ export class Meta2d extends HTMLElement {
 
   getData() {
     const data = structuredClone(this.data);
+    // open() 会延迟 1s 清理 this.data.pens 里的旧数据；实时最新数据以 penMap 为准，
+    // 先清空再灌入 penMap，避免打开图纸后 1s 内保存把全部图元重复写出一份。
+    data.pens = [];
     const pens = Array.from(this.penMap.values()).sort((a, b) => a.index - b.index);
     for (const pen of pens) {
 
