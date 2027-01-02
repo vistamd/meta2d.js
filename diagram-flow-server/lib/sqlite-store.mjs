@@ -16,6 +16,18 @@ import {
   dsIdsOfData,
   normalizeAuditFilter,
 } from './store.mjs';
+import {
+  normalizeAlarmEvent,
+  normalizeAlarmFilter,
+  matchAlarmEvent,
+  normalizeHistoryPoints,
+  normalizeHistoryFilter,
+  matchHistoryPoint,
+  historyRetentionCutoff,
+  HISTORY_POINTS_CAP,
+  alarmStateOf,
+  ALARM_EVENTS_CAP,
+} from './alarm-history.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -32,6 +44,7 @@ export class SqliteStore {
     this.dataDir = path.resolve(dataDir);
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.dbPath = path.join(this.dataDir, 'diagram-flow.db');
+    this.historyPurgeAt = new Map();
     this.cipher = resolveCredentialCipher(options);
     this.credentialsEncrypted = !!this.cipher;
     const { DatabaseSync } = require('node:sqlite');
@@ -114,6 +127,33 @@ export class SqliteStore {
       );
       CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts DESC);
       CREATE INDEX IF NOT EXISTS idx_audit_drawing ON audit_log(drawing_id);
+      CREATE TABLE IF NOT EXISTS alarm_events (
+        id TEXT PRIMARY KEY,
+        drawing_id TEXT NOT NULL,
+        site TEXT,
+        ds_id TEXT,
+        ds_name TEXT,
+        point_key TEXT NOT NULL,
+        point_name TEXT,
+        type TEXT NOT NULL,
+        level TEXT NOT NULL,
+        message TEXT,
+        value TEXT,
+        started_at INTEGER NOT NULL,
+        ended_at INTEGER,
+        ack_at INTEGER,
+        ack_by TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_alarm_drawing ON alarm_events(drawing_id, started_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_alarm_key ON alarm_events(drawing_id, point_key);
+      CREATE TABLE IF NOT EXISTS history_points (
+        drawing_id TEXT NOT NULL,
+        point_key TEXT NOT NULL,
+        t INTEGER NOT NULL,
+        v TEXT,
+        PRIMARY KEY (drawing_id, point_key, t)
+      );
+      CREATE INDEX IF NOT EXISTS idx_history_t ON history_points(drawing_id, t);
     `);
   }
 
@@ -355,6 +395,8 @@ export class SqliteStore {
         .get(id).c;
       this.db.prepare('DELETE FROM credentials WHERE drawing_id = ?').run(id);
       this.db.prepare('DELETE FROM drawing_versions WHERE drawing_id = ?').run(id);
+      this.db.prepare('DELETE FROM alarm_events WHERE drawing_id = ?').run(id);
+      this.db.prepare('DELETE FROM history_points WHERE drawing_id = ?').run(id);
       this.db.prepare('DELETE FROM drawings WHERE id = ?').run(id);
       return { id, site: row.site, deleted: true, removedCredentials: count };
     });
@@ -465,5 +507,173 @@ export class SqliteStore {
       };
     });
     return { items, total };
+  }
+
+  // ---- 报警事件 ----
+
+  async addAlarmEvents(drawingId, events) {
+    this.readRow(drawingId);
+    const norm = Array.isArray(events) ? events : [events];
+    if (!norm.length) return { items: [] };
+    const siteRow = this.db.prepare('SELECT site FROM drawings WHERE id = ?').get(drawingId);
+    const site = siteRow?.site || DEFAULT_SITE;
+    const items = [];
+    return this.tx(() => {
+      const cnt = this.db.prepare('SELECT COUNT(*) AS c FROM alarm_events WHERE drawing_id = ?').get(drawingId).c;
+      let excess = Math.max(0, cnt + norm.length - ALARM_EVENTS_CAP);
+      if (excess > 0) {
+        this.db
+          .prepare(
+            `DELETE FROM alarm_events WHERE drawing_id = ? AND id IN (
+               SELECT id FROM alarm_events WHERE drawing_id = ? ORDER BY started_at ASC LIMIT ?)`
+          )
+          .run(drawingId, drawingId, excess);
+      }
+      for (const raw of norm) {
+        const ev = normalizeAlarmEvent(raw, { drawingId, site });
+        ev.id = `evt_${crypto.randomBytes(6).toString('hex')}`;
+        this.db
+          .prepare(
+            `INSERT INTO alarm_events (id, drawing_id, site, ds_id, ds_name, point_key, point_name, type, level, message, value, started_at, ended_at, ack_at, ack_by)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+          )
+          .run(
+            ev.id, drawingId, site, ev.dsId, ev.dsName, ev.pointKey, ev.pointName, ev.type, ev.level,
+            ev.message, ev.value, ev.startedAt, ev.endedAt, ev.ackAt, ev.ackBy
+          );
+        items.push({ ...ev, state: alarmStateOf(ev) });
+      }
+      return { items };
+    });
+  }
+
+  async ackAlarmEvent(drawingId, eventId, by = null) {
+    return this.tx(() => {
+      const row = this.db.prepare('SELECT * FROM alarm_events WHERE drawing_id = ? AND id = ?').get(drawingId, eventId);
+      if (!row) throw httpError(404, 'Alarm event not found');
+      if (!row.ack_at) {
+        this.db
+          .prepare('UPDATE alarm_events SET ack_at = ?, ack_by = ? WHERE id = ?')
+          .run(Date.now(), by ? String(by).slice(0, 64) : null, eventId);
+        row.ack_at = Date.now();
+        row.ack_by = by ? String(by).slice(0, 64) : null;
+      }
+      return this.alarmRowToEvent(row);
+    });
+  }
+
+  alarmRowToEvent(r) {
+    return {
+      id: r.id,
+      site: r.site,
+      drawingId: r.drawing_id,
+      dsId: r.ds_id,
+      dsName: r.ds_name,
+      pointKey: r.point_key,
+      pointName: r.point_name,
+      type: r.type,
+      level: r.level,
+      message: r.message,
+      value: r.value,
+      startedAt: r.started_at,
+      endedAt: r.ended_at ?? null,
+      ackAt: r.ack_at ?? null,
+      ackBy: r.ack_by ?? null,
+    };
+  }
+
+  /** 恢复（关闭）报警事件：写 endedAt；幂等 */
+  async closeAlarmEvent(drawingId, eventId, endedAt = null) {
+    return this.tx(() => {
+      this.readRow(drawingId);
+      const ts = Number(endedAt) || Date.now();
+      this.db
+        .prepare('UPDATE alarm_events SET ended_at = ? WHERE drawing_id = ? AND id = ? AND ended_at IS NULL')
+        .run(ts, drawingId, eventId);
+      const row = this.db.prepare('SELECT * FROM alarm_events WHERE drawing_id = ? AND id = ?').get(drawingId, eventId);
+      if (!row) throw httpError(404, 'Alarm event not found');
+      return { ...this.alarmRowToEvent(row), state: alarmStateOf(this.alarmRowToEvent(row)) };
+    });
+  }
+
+  async listAlarmEvents(drawingId, filter = {}) {
+    this.readRow(drawingId);
+    const f = normalizeAlarmFilter(filter);
+    const rows = this.db
+      .prepare('SELECT * FROM alarm_events WHERE drawing_id = ? ORDER BY started_at DESC LIMIT ?')
+      .all(drawingId, ALARM_EVENTS_CAP);
+    const all = rows.map((r) => this.alarmRowToEvent(r)).filter((ev) => matchAlarmEvent(ev, f));
+    return { items: all.slice(0, f.limit), total: all.length };
+  }
+
+  // ---- 历史点位 ----
+
+  /** 惰性清理：保留期删除（每图纸 60s 节流）+ 容量封顶（超容量即执行） */
+  purgeHistoryUnlocked(drawingId) {
+    const now = Date.now();
+    const cutoff = historyRetentionCutoff(now);
+    const last = this.historyPurgeAt.get(drawingId) || 0;
+    if (cutoff > 0 && now - last >= 60000) {
+      this.historyPurgeAt.set(drawingId, now);
+      this.db.prepare('DELETE FROM history_points WHERE drawing_id = ? AND t < ?').run(drawingId, cutoff);
+    }
+    const count = this.db.prepare('SELECT COUNT(*) AS c FROM history_points WHERE drawing_id = ?').get(drawingId).c;
+    if (count > HISTORY_POINTS_CAP) {
+      this.db
+        .prepare(
+          `DELETE FROM history_points WHERE drawing_id = ? AND rowid NOT IN (
+             SELECT rowid FROM history_points WHERE drawing_id = ? ORDER BY t DESC LIMIT ?
+           )`
+        )
+        .run(drawingId, drawingId, HISTORY_POINTS_CAP);
+    }
+  }
+
+  async addHistoryPoints(drawingId, raw) {
+    this.readRow(drawingId);
+    const points = normalizeHistoryPoints(raw);
+    if (!points.length) return { saved: 0 };
+    return this.tx(() => {
+      const stmt = this.db.prepare(
+        `INSERT INTO history_points (drawing_id, point_key, t, v) VALUES (?,?,?,?)
+         ON CONFLICT(drawing_id, point_key, t) DO UPDATE SET v = excluded.v`
+      );
+      for (const p of points) stmt.run(drawingId, p.key, p.t, p.v);
+      this.purgeHistoryUnlocked(drawingId);
+      return { saved: points.length };
+    });
+  }
+
+  async listHistory(drawingId, filter = {}) {
+    this.readRow(drawingId);
+    const f = normalizeHistoryFilter(filter);
+    const where = ['drawing_id = ?'];
+    const params = [drawingId];
+    if (f.key) {
+      where.push('point_key = ?');
+      params.push(f.key);
+    }
+    if (f.from !== undefined) {
+      where.push('t >= ?');
+      params.push(f.from);
+    }
+    if (f.to !== undefined) {
+      where.push('t <= ?');
+      params.push(f.to);
+    }
+    const whereSql = ` WHERE ${where.join(' AND ')}`;
+    const total = this.db.prepare(`SELECT COUNT(*) AS c FROM history_points${whereSql}`).get(...params).c;
+    const bounds = this.db
+      .prepare(`SELECT MIN(t) AS oldest, MAX(t) AS newest FROM history_points${whereSql}`)
+      .get(...params);
+    const rows = this.db
+      .prepare(`SELECT point_key, t, v FROM history_points${whereSql} ORDER BY t ASC LIMIT ?`)
+      .all(...params, f.limit);
+    return {
+      items: rows.map((r) => ({ key: r.point_key, t: r.t, v: r.v })),
+      total,
+      oldest: total ? bounds.oldest : null,
+      newest: total ? bounds.newest : null,
+    };
   }
 }

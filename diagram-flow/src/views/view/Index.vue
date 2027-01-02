@@ -3,16 +3,20 @@
     <le5le-meta2d></le5le-meta2d>
     <LinkHud />
     <ReleaseBadge />
+    <AlarmBar :drawing-id="currentDrawingId" />
+    <TrendDialog :drawing-id="currentDrawingId" />
   </div>
 </template>
 
 <script lang="ts" setup>
-import { onBeforeUnmount, onMounted } from 'vue';
+import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { useRoute } from 'vue-router';
 import { createMeta2d, Meta2d, Mode } from '@meta2d/core';
 import { getFile } from '../../services/storage';
 import { loadDrawingWithCredentials } from '../../services/storage/remote';
 import { startLinkMonitor, stopLinkMonitor } from '../../services/linkMonitor';
+import { startAlarmEngine, stopAlarmEngine } from '../../services/alarmEngine';
+import { startHistoryRecorder, stopHistoryRecorder } from '../../services/historyRecorder';
 import {
   clampPollMs,
   startReleaseWatch,
@@ -21,6 +25,8 @@ import {
 import { hotSwapDrawing } from '../../services/hotSwap';
 import LinkHud from './components/LinkHud.vue';
 import ReleaseBadge from './components/ReleaseBadge.vue';
+import AlarmBar from './components/AlarmBar.vue';
+import TrendDialog from './components/TrendDialog.vue';
 import { MessagePlugin } from 'tdesign-vue-next';
 import { useI18n } from 'vue-i18n';
 
@@ -28,6 +34,8 @@ const { t } = useI18n();
 const route = useRoute();
 
 let meta2d: Meta2d;
+/** 当前图纸 id（后端模式），供报警/趋势组件查询历史 */
+const currentDrawingId = ref<string | null>(null);
 
 const npmUrl = (pkg: string): string => {
   // 开发阶段：映射到源码
@@ -65,8 +73,11 @@ onMounted(async () => {
         release: useRelease,
         version: pinnedVersion,
       });
+      currentDrawingId.value = drawingId;
       meta2d.open(rec.data);
       startLinkMonitor(meta2d);
+      startAlarmEngine(meta2d, { drawingId });
+      startHistoryRecorder(meta2d, { drawingId });
       setTimeout(() => meta2d.fitView(true), 100);
 
       // 发布版运行页：监视发布变化，发布新版本后自动热切换（不整页刷新、保留视图与当前连接凭据注入流程）
@@ -82,6 +93,8 @@ onMounted(async () => {
             const swapped = hotSwapDrawing(meta2d, next.data, { preserveView: true });
             // open() 重建了数据源连接与触发器，链路监控需重新绑定到新图元的绑定索引
             startLinkMonitor(meta2d);
+            startAlarmEngine(meta2d, { drawingId });
+            startHistoryRecorder(meta2d, { drawingId });
             MessagePlugin.success?.(`已更新到发布版本 v${next.version}`);
             console.warn(
               `[release] 热更新完成 v${rec.version} -> v${next.version} (${meta.releaseVersion}), pens=${swapped.penCount}, viewPreserved=${swapped.preservedView}`
@@ -106,6 +119,8 @@ onMounted(async () => {
 
         meta2d.open(data);
         startLinkMonitor(meta2d);
+        startAlarmEngine(meta2d);
+        startHistoryRecorder(meta2d);
 
         setTimeout(() => {
           meta2d.fitView(true); // 自适应视图，留20px边距
@@ -123,6 +138,8 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   stopReleaseWatch();
   stopLinkMonitor();
+  stopAlarmEngine();
+  stopHistoryRecorder();
 });
 </script>
 <style lang="postcss" scoped>

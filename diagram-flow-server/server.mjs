@@ -268,6 +268,71 @@ export function createServer(options = {}) {
         }
       }
 
+      // 报警事件：/api/drawings/:id/alarm-events（含 /ack 与 /:eventId 恢复）
+      const alarmCloseMatch = pathname.match(/^\/api\/drawings\/([^/]+)\/alarm-events\/([^/]+)$/);
+      if (alarmCloseMatch && req.method === 'PATCH') {
+        const id = decodeURIComponent(alarmCloseMatch[1]);
+        assertSafeId(id, 'drawingId');
+        const body = await readBody(req);
+        const ev = await store.closeAlarmEvent(id, decodeURIComponent(alarmCloseMatch[2]), body.endedAt);
+        return send(res, 200, ev, headers);
+      }
+      const alarmMatch = pathname.match(/^\/api\/drawings\/([^/]+)\/alarm-events(\/ack)?$/);
+      if (alarmMatch) {
+        const id = decodeURIComponent(alarmMatch[1]);
+        const isAck = !!alarmMatch[2];
+        assertSafeId(id, 'drawingId');
+        if (req.method === 'POST' && !isAck) {
+          const body = await readBody(req);
+          const result = await store.addAlarmEvents(id, body.events ?? [body]);
+          return send(res, 201, result, headers);
+        }
+        if (req.method === 'POST' && isAck) {
+          const body = await readBody(req);
+          if (!body.eventId) return send(res, 400, { error: 'eventId required' }, headers);
+          const ev = await store.ackAlarmEvent(id, body.eventId, body.by ?? actor);
+          await audit({
+            site: ev.site,
+            drawingId: id,
+            action: 'alarm.ack',
+            detail: { eventId: ev.id, pointKey: ev.pointKey, level: ev.level },
+          });
+          return send(res, 200, ev, headers);
+        }
+        if (req.method === 'GET' && !isAck) {
+          const result = await store.listAlarmEvents(id, {
+            status: url.searchParams.get('status') || undefined,
+            level: url.searchParams.get('level') || undefined,
+            key: url.searchParams.get('key') || undefined,
+            from: url.searchParams.get('from') || undefined,
+            to: url.searchParams.get('to') || undefined,
+            limit: url.searchParams.get('limit') || undefined,
+          });
+          return send(res, 200, result, headers);
+        }
+      }
+
+      // 历史点位：/api/drawings/:id/history
+      const historyMatch = pathname.match(/^\/api\/drawings\/([^/]+)\/history$/);
+      if (historyMatch) {
+        const id = decodeURIComponent(historyMatch[1]);
+        assertSafeId(id, 'drawingId');
+        if (req.method === 'POST') {
+          const body = await readBody(req);
+          const result = await store.addHistoryPoints(id, body.points ?? body);
+          return send(res, 201, result, headers);
+        }
+        if (req.method === 'GET') {
+          const result = await store.listHistory(id, {
+            key: url.searchParams.get('key') || undefined,
+            from: url.searchParams.get('from') || undefined,
+            to: url.searchParams.get('to') || undefined,
+            limit: url.searchParams.get('limit') || undefined,
+          });
+          return send(res, 200, result, headers);
+        }
+      }
+
       // 单图纸 CRUD
       const drawMatch = pathname.match(/^\/api\/drawings\/([^/]+)$/);
       if (drawMatch) {

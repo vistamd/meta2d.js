@@ -13,6 +13,18 @@ import {
   dsIdsOfData,
   normalizeAuditFilter,
 } from './store.mjs';
+import {
+  normalizeAlarmEvent,
+  normalizeAlarmFilter,
+  matchAlarmEvent,
+  normalizeHistoryPoints,
+  normalizeHistoryFilter,
+  matchHistoryPoint,
+  historyRetentionCutoff,
+  HISTORY_POINTS_CAP,
+  alarmStateOf,
+  ALARM_EVENTS_CAP,
+} from './alarm-history.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -60,6 +72,7 @@ export class PostgresStore {
     this.cipher = resolveCredentialCipher(options);
     this.credentialsEncrypted = !!this.cipher;
     this.migratedCredentials = 0;
+    this.historyPurgeAt = new Map();
     const pg = require('pg');
     this.pg = pg;
 
@@ -160,6 +173,33 @@ export class PostgresStore {
         CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts DESC);
         CREATE INDEX IF NOT EXISTS idx_audit_drawing ON audit_log(drawing_id);
         CREATE INDEX IF NOT EXISTS idx_audit_site ON audit_log(site);
+        CREATE TABLE IF NOT EXISTS alarm_events (
+          id TEXT PRIMARY KEY,
+          drawing_id TEXT NOT NULL REFERENCES drawings(id) ON DELETE CASCADE,
+          site TEXT,
+          ds_id TEXT,
+          ds_name TEXT,
+          point_key TEXT NOT NULL,
+          point_name TEXT,
+          type TEXT NOT NULL,
+          level TEXT NOT NULL,
+          message TEXT,
+          value TEXT,
+          started_at BIGINT NOT NULL,
+          ended_at BIGINT,
+          ack_at BIGINT,
+          ack_by TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_alarm_drawing ON alarm_events(drawing_id, started_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_alarm_key ON alarm_events(drawing_id, point_key);
+        CREATE TABLE IF NOT EXISTS history_points (
+          drawing_id TEXT NOT NULL REFERENCES drawings(id) ON DELETE CASCADE,
+          point_key TEXT NOT NULL,
+          t BIGINT NOT NULL,
+          v TEXT,
+          PRIMARY KEY (drawing_id, point_key, t)
+        );
+        CREATE INDEX IF NOT EXISTS idx_history_t ON history_points(drawing_id, t);
       `);
       if (this.cipher) {
         // 已配置 CREDENTIAL_KEY：把遗留明文凭据行原地加密（幂等；advisory lock 内串行，多实例启动安全）
@@ -620,5 +660,227 @@ export class PostgresStore {
       ip: r.ip,
     }));
     return { items, total };
+  }
+
+  // ---- 报警事件 ----
+
+  alarmRowToEvent(r) {
+    return {
+      id: r.id,
+      site: r.site,
+      drawingId: r.drawing_id,
+      dsId: r.ds_id,
+      dsName: r.ds_name,
+      pointKey: r.point_key,
+      pointName: r.point_name,
+      type: r.type,
+      level: r.level,
+      message: r.message,
+      value: r.value,
+      startedAt: Number(r.started_at),
+      endedAt: r.ended_at === null || r.ended_at === undefined ? null : Number(r.ended_at),
+      ackAt: r.ack_at === null || r.ack_at === undefined ? null : Number(r.ack_at),
+      ackBy: r.ack_by ?? null,
+    };
+  }
+
+  async addAlarmEvents(drawingId, events) {
+    await this.init();
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // 行锁防并发覆盖（与图纸写锁同口径），同时校验图纸存在
+      await client.query('SELECT id FROM drawings WHERE id = $1 FOR UPDATE', [drawingId]);
+      const siteRes = await client.query('SELECT site FROM drawings WHERE id = $1', [drawingId]);
+      if (!siteRes.rows.length) throw httpError(404, 'Drawing not found');
+      const site = siteRes.rows[0].site || DEFAULT_SITE;
+      const norm = Array.isArray(events) ? events : [events];
+      const items = [];
+      for (const raw of norm) {
+        const ev = normalizeAlarmEvent(raw, { drawingId, site });
+        ev.id = `evt_${crypto.randomBytes(6).toString('hex')}`;
+        await client.query(
+          `INSERT INTO alarm_events (id, drawing_id, site, ds_id, ds_name, point_key, point_name, type, level, message, value, started_at, ended_at, ack_at, ack_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+          [
+            ev.id, drawingId, site, ev.dsId, ev.dsName, ev.pointKey, ev.pointName, ev.type, ev.level,
+            ev.message, ev.value, ev.startedAt, ev.endedAt, ev.ackAt, ev.ackBy,
+          ]
+        );
+        items.push({ ...ev, state: alarmStateOf(ev) });
+      }
+      // 容量封顶：保留最近 ALARM_EVENTS_CAP 条
+      await client.query(
+        `DELETE FROM alarm_events WHERE drawing_id = $1 AND id IN (
+           SELECT id FROM alarm_events WHERE drawing_id = $1 ORDER BY started_at ASC
+           OFFSET $2)`,
+        [drawingId, ALARM_EVENTS_CAP]
+      );
+      await client.query('COMMIT');
+      return { items };
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // 连接已失效
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async ackAlarmEvent(drawingId, eventId, by = null) {
+    await this.init();
+    const { rows } = await this.pool.query(
+      `UPDATE alarm_events SET ack_at = $3, ack_by = $4
+       WHERE drawing_id = $1 AND id = $2 AND ack_at IS NULL
+       RETURNING *`,
+      [drawingId, eventId, Date.now(), by ? String(by).slice(0, 64) : null]
+    );
+    if (rows.length) return this.alarmRowToEvent(rows[0]);
+    // 未更新：事件不存在，或已确认（幂等返回现有记录）
+    const exist = await this.pool.query('SELECT * FROM alarm_events WHERE drawing_id = $1 AND id = $2', [
+      drawingId,
+      eventId,
+    ]);
+    if (!exist.rows.length) throw httpError(404, 'Alarm event not found');
+    return this.alarmRowToEvent(exist.rows[0]);
+  }
+
+  async assertDrawingExists(drawingId) {
+    const { rows } = await this.pool.query('SELECT id FROM drawings WHERE id = $1', [drawingId]);
+    if (!rows.length) throw httpError(404, 'Drawing not found');
+  }
+
+  /** 恢复（关闭）报警事件：写 endedAt；幂等 */
+  async closeAlarmEvent(drawingId, eventId, endedAt = null) {
+    await this.init();
+    await this.assertDrawingExists(drawingId);
+    const ts = Number(endedAt) || Date.now();
+    const upd = await this.pool.query(
+      'UPDATE alarm_events SET ended_at = $3 WHERE drawing_id = $1 AND id = $2 AND ended_at IS NULL RETURNING *',
+      [drawingId, eventId, ts]
+    );
+    if (upd.rows.length) return { ...this.alarmRowToEvent(upd.rows[0]), state: alarmStateOf(this.alarmRowToEvent(upd.rows[0])) };
+    const exist = await this.pool.query('SELECT * FROM alarm_events WHERE drawing_id = $1 AND id = $2', [drawingId, eventId]);
+    if (!exist.rows.length) throw httpError(404, 'Alarm event not found');
+    return { ...this.alarmRowToEvent(exist.rows[0]), state: alarmStateOf(this.alarmRowToEvent(exist.rows[0])) };
+  }
+
+  async listAlarmEvents(drawingId, filter = {}) {
+    await this.init();
+    await this.assertDrawingExists(drawingId);
+    const f = normalizeAlarmFilter(filter);
+    const where = ['drawing_id = $1'];
+    const params = [drawingId];
+    const add = (sql, value) => {
+      params.push(value);
+      where.push(sql.replace('$?', `$${params.length}`));
+    };
+    if (f.level) add('level = $?', f.level);
+    if (f.key) add('point_key = $?', f.key);
+    if (f.from !== undefined) add('started_at >= $?', f.from);
+    if (f.to !== undefined) add('started_at <= $?', f.to);
+    const whereSql = ` WHERE ${where.join(' AND ')}`;
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::int AS c FROM alarm_events${whereSql}`,
+      params
+    );
+    const total = Number(countRes.rows[0].c);
+    const limitIdx = params.length + 1;
+    const { rows } = await this.pool.query(
+      `SELECT * FROM alarm_events${whereSql} ORDER BY started_at DESC LIMIT $${limitIdx}`,
+      [...params, f.limit]
+    );
+    const all = rows.map((r) => this.alarmRowToEvent(r)).filter((ev) => matchAlarmEvent(ev, f));
+    return { items: all, total };
+  }
+
+  // ---- 历史点位 ----
+
+  /** 惰性清理：保留期删除（每图纸 60s 节流）+ 容量封顶（超容量即执行） */
+  async purgeHistoryThrottled(drawingId, client) {
+    const now = Date.now();
+    const cutoff = historyRetentionCutoff(now);
+    const last = this.historyPurgeAt.get(drawingId) || 0;
+    if (cutoff > 0 && now - last >= 60000) {
+      this.historyPurgeAt.set(drawingId, now);
+      await client.query('DELETE FROM history_points WHERE drawing_id = $1 AND t < $2', [drawingId, cutoff]);
+    }
+    const countRes = await client.query(
+      'SELECT COUNT(*)::int AS c FROM history_points WHERE drawing_id = $1',
+      [drawingId]
+    );
+    if (Number(countRes.rows[0].c) > HISTORY_POINTS_CAP) {
+      await client.query(
+        `DELETE FROM history_points WHERE drawing_id = $1 AND ctid NOT IN (
+           SELECT ctid FROM history_points WHERE drawing_id = $1 ORDER BY t DESC LIMIT $2
+         )`,
+        [drawingId, HISTORY_POINTS_CAP]
+      );
+    }
+  }
+
+  async addHistoryPoints(drawingId, raw) {
+    await this.init();
+    await this.assertDrawingExists(drawingId);
+    const points = normalizeHistoryPoints(raw);
+    if (!points.length) return { saved: 0 };
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      for (const p of points) {
+        await client.query(
+          `INSERT INTO history_points (drawing_id, point_key, t, v) VALUES ($1,$2,$3,$4)
+           ON CONFLICT (drawing_id, point_key, t) DO UPDATE SET v = excluded.v`,
+          [drawingId, p.key, p.t, p.v]
+        );
+      }
+      await this.purgeHistoryThrottled(drawingId, client);
+      await client.query('COMMIT');
+      return { saved: points.length };
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // 连接已失效
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async listHistory(drawingId, filter = {}) {
+    await this.init();
+    await this.assertDrawingExists(drawingId);
+    const f = normalizeHistoryFilter(filter);
+    const where = ['drawing_id = $1'];
+    const params = [drawingId];
+    const add = (sql, value) => {
+      params.push(value);
+      where.push(sql.replace('$?', `$${params.length}`));
+    };
+    if (f.key) add('point_key = $?', f.key);
+    if (f.from !== undefined) add('t >= $?', f.from);
+    if (f.to !== undefined) add('t <= $?', f.to);
+    const whereSql = ` WHERE ${where.join(' AND ')}`;
+    const aggRes = await this.pool.query(
+      `SELECT COUNT(*)::int AS c, MIN(t) AS oldest, MAX(t) AS newest FROM history_points${whereSql}`,
+      params
+    );
+    const total = Number(aggRes.rows[0].c);
+    const limitIdx = params.length + 1;
+    const { rows } = await this.pool.query(
+      `SELECT point_key, t, v FROM history_points${whereSql} ORDER BY t ASC LIMIT $${limitIdx}`,
+      [...params, f.limit]
+    );
+    return {
+      items: rows.map((r) => ({ key: r.point_key, t: Number(r.t), v: r.v })),
+      total,
+      oldest: total ? Number(aggRes.rows[0].oldest) : null,
+      newest: total ? Number(aggRes.rows[0].newest) : null,
+    };
   }
 }

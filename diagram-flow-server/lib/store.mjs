@@ -8,6 +8,19 @@ import {
   decodeCredential,
   isEncryptedPayload,
 } from './credential-crypto.mjs';
+import {
+  normalizeAlarmEvent,
+  normalizeAlarmFilter,
+  matchAlarmEvent,
+  normalizeHistoryPoints,
+  normalizeHistoryFilter,
+  matchHistoryPoint,
+  alarmStateOf,
+  historyRetentionCutoff,
+  ALARM_EVENTS_CAP,
+  HISTORY_POINTS_CAP,
+  HISTORY_COMPACT_BYTES,
+} from './alarm-history.mjs';
 
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 export const DEFAULT_SITE = 'default';
@@ -82,6 +95,12 @@ export class DrawingStore {
     this.dataDir = path.resolve(dataDir);
     this.drawingsDir = path.join(this.dataDir, 'drawings');
     this.credentialsDir = path.join(this.dataDir, 'credentials');
+    this.alarmsDir = path.join(this.dataDir, 'alarms');
+    this.historyDir = path.join(this.dataDir, 'history');
+    /** 每图纸历史惰性清理节流：drawingId -> 上次保留期清理时间 */
+    this.historyPurgeAt = new Map();
+    /** 每图纸压实后累计追加行数（估算容量触发压实） */
+    this.historyAppended = new Map();
     this.auditPath = path.join(this.dataDir, 'audit.jsonl');
     this.cipher = resolveCredentialCipher(options);
     this.credentialsEncrypted = !!this.cipher;
@@ -112,6 +131,8 @@ export class DrawingStore {
   async init() {
     await fs.mkdir(this.drawingsDir, { recursive: true });
     await fs.mkdir(this.credentialsDir, { recursive: true });
+    await fs.mkdir(this.alarmsDir, { recursive: true });
+    await fs.mkdir(this.historyDir, { recursive: true });
     this.migratedCredentials = await this.migrateCredentials();
   }
 
@@ -150,6 +171,14 @@ export class DrawingStore {
     assertSafeId(drawingId, 'drawingId');
     assertSafeId(dsId, 'dsId');
     return path.join(this.credentialsDir, `${drawingId}__${dsId}.json`);
+  }
+
+  alarmPath(drawingId) {
+    return path.join(this.alarmsDir, `${assertSafeId(drawingId, 'drawingId')}.json`);
+  }
+
+  historyPath(drawingId) {
+    return path.join(this.historyDir, `${assertSafeId(drawingId, 'drawingId')}.json`);
   }
 
   async readRecord(id) {
@@ -368,8 +397,13 @@ export class DrawingStore {
       const rec = await this.readRecord(id);
       this.assertSite(rec, opts.site);
       await fs.unlink(this.drawingPath(id));
-      // 清理该图纸的全部凭据
+      // 清理该图纸的全部凭据与报警/历史数据
       const removed = await this.pruneCredentialsUnlocked(id, new Set());
+      for (const file of [this.alarmPath(id), this.historyPath(id)]) {
+        await fs.unlink(file).catch((err) => {
+          if (err.code !== 'ENOENT') throw err;
+        });
+      }
       return { id, site: rec.site, deleted: true, removedCredentials: removed.length };
     });
   }
@@ -473,5 +507,173 @@ export class DrawingStore {
       .filter(Boolean)
       .filter((it) => matchAudit(it, f));
     return { items: all.slice(-f.limit).reverse(), total: all.length };
+  }
+
+  // ---- 报警事件（文件驱动：每图纸一个 JSON 数组，容量封顶） ----
+
+  async addAlarmEvents(drawingId, events) {
+    return this.withLock(`alarms:${drawingId}`, async () => {
+      const rec = await this.readRecord(drawingId);
+      this.assertSite(rec, undefined);
+      const norm = Array.isArray(events) ? events : [events];
+      if (!norm.length) return { items: [] };
+      let list = [];
+      try {
+        const parsed = JSON.parse(await fs.readFile(this.alarmPath(drawingId), 'utf8'));
+        if (Array.isArray(parsed)) list = parsed;
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+      }
+      const items = norm.map((raw) => {
+        const ev = normalizeAlarmEvent(raw, { drawingId, site: rec.site });
+        ev.id = `evt_${crypto.randomBytes(6).toString('hex')}`;
+        return { ...ev, state: alarmStateOf(ev) };
+      });
+      list.push(...items);
+      if (list.length > ALARM_EVENTS_CAP) list = list.slice(-ALARM_EVENTS_CAP);
+      await writeJsonAtomic(this.alarmPath(drawingId), list);
+      return { items };
+    });
+  }
+
+  async ackAlarmEvent(drawingId, eventId, by = null) {
+    return this.withLock(`alarms:${drawingId}`, async () => {
+      const rec = await this.readRecord(drawingId);
+      const list = JSON.parse(await fs.readFile(this.alarmPath(drawingId), 'utf8'));
+      const ev = list.find((x) => x?.id === eventId);
+      if (!ev) throw httpError(404, 'Alarm event not found');
+      if (!ev.ackAt) {
+        ev.ackAt = Date.now();
+        ev.ackBy = by ? String(by).slice(0, 64) : null;
+        await writeJsonAtomic(this.alarmPath(drawingId), list);
+      }
+      return ev;
+    });
+  }
+
+  /** 恢复（关闭）报警事件：写 endedAt；幂等 */
+  async closeAlarmEvent(drawingId, eventId, endedAt = null) {
+    return this.withLock(`alarms:${drawingId}`, async () => {
+      await this.readRecord(drawingId);
+      const list = JSON.parse(await fs.readFile(this.alarmPath(drawingId), 'utf8'));
+      const ev = list.find((x) => x?.id === eventId);
+      if (!ev) throw httpError(404, 'Alarm event not found');
+      if (ev.endedAt === null || ev.endedAt === undefined) {
+        ev.endedAt = Number(endedAt) || Date.now();
+        await writeJsonAtomic(this.alarmPath(drawingId), list);
+      }
+      return { ...ev, state: alarmStateOf(ev) };
+    });
+  }
+
+  async listAlarmEvents(drawingId, filter = {}) {
+    await this.readRecord(drawingId);
+    const f = normalizeAlarmFilter(filter);
+    let list = [];
+    try {
+      const parsed = JSON.parse(await fs.readFile(this.alarmPath(drawingId), 'utf8'));
+      if (Array.isArray(parsed)) list = parsed;
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+    const all = list.filter((it) => it && matchAlarmEvent(it, f));
+    return { items: all.slice(-f.limit).reverse(), total: all.length };
+  }
+
+  // ---- 历史点位（文件驱动：JSONL 追加写 + 惰性压实；同 (key,t) 后写胜出；容量/保留统一口径） ----
+
+  /** 压实：去重（同 key+t 保留最后一条）、按保留期过滤、按容量封顶 */
+  compactHistoryLines(lines) {
+    const map = new Map();
+    for (const p of lines) {
+      if (p && p.key !== undefined && Number.isFinite(p.t)) map.set(`${p.key}\u0000${p.t}`, p);
+    }
+    let list = Array.from(map.values()).sort((a, b) => a.t - b.t);
+    const cutoff = historyRetentionCutoff();
+    if (cutoff > 0) list = list.filter((p) => p.t >= cutoff);
+    if (list.length > HISTORY_POINTS_CAP) list = list.slice(-HISTORY_POINTS_CAP);
+    return list;
+  }
+
+  async addHistoryPoints(drawingId, raw) {
+    return this.withLock(`history:${drawingId}`, async () => {
+      await this.readRecord(drawingId);
+      const points = normalizeHistoryPoints(raw);
+      if (!points.length) return { saved: 0 };
+      const file = this.historyPath(drawingId);
+      const text = points.map((p) => JSON.stringify(p)).join('\n') + '\n';
+      await fs.appendFile(file, text, 'utf8');
+      // 惰性压实：文件超阈值 / 到达保留清理周期 / 累计追加超过容量估算
+      const appended = (this.historyAppended.get(drawingId) || 0) + points.length;
+      this.historyAppended.set(drawingId, appended);
+      const cutoff = historyRetentionCutoff();
+      const stat = await fs.stat(file).catch(() => null);
+      const size = stat?.size ?? 0;
+      const lastPurge = this.historyPurgeAt.get(drawingId) || 0;
+      const purgeDue = cutoff > 0 && Date.now() - lastPurge > 60000;
+      if (size > HISTORY_COMPACT_BYTES || purgeDue || appended > HISTORY_POINTS_CAP) {
+        this.historyPurgeAt.set(drawingId, Date.now());
+        this.historyAppended.set(drawingId, 0);
+        const lines = [];
+        try {
+          const raw = await fs.readFile(file, 'utf8');
+          for (const line of raw.split('\n')) {
+            if (!line) continue;
+            try {
+              lines.push(JSON.parse(line));
+            } catch {
+              // 跳过损坏行
+            }
+          }
+        } catch (err) {
+          if (err.code !== 'ENOENT') throw err;
+        }
+        const compacted = this.compactHistoryLines(lines);
+        if (compacted.length) {
+          const text = compacted.map((p) => JSON.stringify(p)).join('\n') + '\n';
+          await writeTextAtomic(file, text);
+        } else {
+          await fs.rm(file, { force: true });
+        }
+      }
+      return { saved: points.length };
+    });
+  }
+
+  async listHistory(drawingId, filter = {}) {
+    await this.readRecord(drawingId);
+    const f = normalizeHistoryFilter(filter);
+    let lines = [];
+    try {
+      const raw = await fs.readFile(this.historyPath(drawingId), 'utf8');
+      // JSON 数组（历史格式或压实产物临时形态）与 JSONL 兼容读取
+      if (raw.trimStart().startsWith('[')) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) lines = parsed;
+      } else {
+        for (const line of raw.split('\n')) {
+          if (!line) continue;
+          try {
+            lines.push(JSON.parse(line));
+          } catch {
+            // 跳过损坏行
+          }
+        }
+      }
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+    const map = new Map();
+    for (const p of lines) {
+      if (p && p.key !== undefined && Number.isFinite(p.t)) map.set(`${p.key}\u0000${p.t}`, p);
+    }
+    const all = Array.from(map.values()).sort((a, b) => a.t - b.t).filter((p) => matchHistoryPoint(p, f));
+    const items = all.slice(-f.limit);
+    return {
+      items,
+      total: all.length,
+      oldest: all.length ? all[0].t : null,
+      newest: all.length ? all[all.length - 1].t : null,
+    };
   }
 }

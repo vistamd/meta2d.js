@@ -258,12 +258,30 @@ export function setMessageNormalizer(js?: string) {
 
 // 所有数据通信的统一回调函数
 function onMessage(msg: any, datasource: Datasource) {
+  // 原始点位值旁路：无论是否绑定图元，把 {key:value} 收集成 [{dsId,key,value}]
+  // 发给主线程（rawValueUpdate），供报警引擎 / 历史归档等面向数据点的消费者使用。
+  const rawItems: Array<{ dsId: string; key: string; value: any }> = [];
+  const pushRaw = (key: string, value: any) => {
+    if (key === undefined || key === null) return;
+    rawItems.push({ dsId: datasource.id, key: String(key), value });
+  };
+  const flushRaw = () => {
+    if (rawItems.length) {
+      self.postMessage({
+        action: WorkerMessage.RawValueCallback,
+        values: rawItems,
+      });
+      rawItems.length = 0;
+    }
+  };
+
   if (Array.isArray(msg) && msg.length) {
     // [{id: dataPointId,value: dataPointValue}]格式数据
     if ((msg[0].id || msg[0].dataId) && Object.prototype.hasOwnProperty.call(msg[0], 'value')) {
       const values: IValue[] = [];
       for (const obj of msg) {
         obj.id = obj.id || obj.dataId;
+        pushRaw(obj.id, obj.value);
         if (varMap?.[obj.id]) {
           vars[obj.id] = obj.value;
         }
@@ -290,6 +308,7 @@ function onMessage(msg: any, datasource: Datasource) {
           values,
         });
       }
+      flushRaw();
       return;
     }
 
@@ -317,6 +336,7 @@ function onMessage(msg: any, datasource: Datasource) {
 
   // {id:value}，直接数据点id:数据点值组成的json数据。推荐
   for (const key in msg) {
+    pushRaw(key, msg[key]);
     if (varMap?.[key]) {
       vars[key] = msg[key];
     }
@@ -343,6 +363,7 @@ function onMessage(msg: any, datasource: Datasource) {
       values,
     });
   }
+  flushRaw();
 }
 
 // 发送多人协作数据

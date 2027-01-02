@@ -1,5 +1,12 @@
+import { industrialSymbols, SYMBOL_LIBRARY_NAME } from './symbols';
+
 export const shapes: any[] = [
   { name: '常用图形', show: true, list: [] },
+  {
+    name: SYMBOL_LIBRARY_NAME,
+    show: true,
+    list: industrialSymbols as any[],
+  },
   {
     name: '基本形状',
     show: true,

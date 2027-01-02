@@ -166,6 +166,52 @@
           {{ $t('运行态超过该时长未收到任何点位更新，即判定链路离线，并在画面上置灰绑定图元。') }}
         </div>
 
+        <!-- 通信故障报警（数据源级） -->
+        <div class="form-row-2 mt-12">
+          <div class="form-item">
+            <label class="form-title">{{ $t('通信故障报警') }}</label>
+            <t-switch v-model="ca(ds).enabled" @change="commit(ds, false)" />
+          </div>
+          <div class="form-item">
+            <label class="form-title">{{ $t('报警级别') }}</label>
+            <t-select v-model="ca(ds).level" :disabled="!ca(ds).enabled" @change="commit(ds, false)">
+              <t-option value="critical" label="严重" />
+              <t-option value="warning" label="警告" />
+              <t-option value="info" label="提示" />
+            </t-select>
+          </div>
+        </div>
+        <div class="form-item mt-8" v-if="ca(ds).enabled">
+          <label class="form-title">{{ $t('自定义文案') }}</label>
+          <t-input v-model="ca(ds).message" :disabled="!ca(ds).enabled" :placeholder="$t('留空自动生成')" @change="commit(ds, false)" />
+        </div>
+        <div class="cred-tip mt-8" v-if="ca(ds).enabled">
+          {{ $t('启用后运行态数据源超时（看门狗阈值）将产生「通信故障」报警事件，恢复上线自动清警；可在报警面板确认与查询。') }}
+        </div>
+
+        <!-- 历史归档 -->
+        <div class="form-row-2 mt-12">
+          <div class="form-item">
+            <label class="form-title">{{ $t('历史归档') }}</label>
+            <t-switch v-model="hs(ds).enabled" @change="commit(ds, false)" />
+          </div>
+          <div class="form-item">
+            <label class="form-title">{{ $t('归档间隔 (ms)') }}</label>
+            <t-input-number
+              v-model="hs(ds).intervalMs"
+              theme="normal"
+              :min="1000"
+              :max="3600000"
+              :step="500"
+              :disabled="!hs(ds).enabled"
+              @change="commit(ds, false)"
+            />
+          </div>
+        </div>
+        <div class="cred-tip mt-8">
+          {{ $t('启用后运行页按间隔归档有变化的点位值到后端（趋势曲线查询）；需后端图纸模式。报警配置见各点位的「告警」。') }}
+        </div>
+
         <!-- 数据点表 -->
         <div class="sub-title mt-16">
           {{ $t('数据点 dataPoints') }} ({{ (ds.dataPoints || []).length }})
@@ -183,6 +229,16 @@
               <t-select v-model="row.type" size="small" @change="commit(ds, false)">
                 <t-option v-for="t in POINT_TYPES" :key="t" :value="t" :label="t" />
               </t-select>
+              <t-button
+                size="small"
+                theme="primary"
+                variant="text"
+                class="alarm-btn"
+                :class="{ 'has-alarm': hasAlarm(row) }"
+                @click="openAlarm(ds, row)"
+              >
+                {{ hasAlarm(row) ? '告警●' : '告警' }}
+              </t-button>
               <t-button size="small" theme="danger" variant="text" @click="delPoint(ds, row.key)">
                 {{ $t('删') }}
               </t-button>
@@ -198,6 +254,74 @@
         </div>
       </t-collapse-panel>
     </t-collapse>
+
+    <t-dialog
+      v-model:visible="alarmVisible"
+      :header="`报警配置 · ${alarmRow?.key || ''}`"
+      width="520px"
+      :footer="false"
+    >
+      <div class="alarm-config-dialog" v-if="alarmRow">
+        <div class="ac-row">
+          <label>启用报警</label>
+          <t-switch v-model="alarmRow.alarm.enabled" />
+        </div>
+        <div class="ac-row">
+          <label>报警类型</label>
+          <t-select v-model="alarmRow.alarm.type" :disabled="!alarmRow.alarm.enabled" style="width: 180px">
+            <t-option value="high" label="高限" />
+            <t-option value="low" label="低限" />
+            <t-option value="range" label="超范围" />
+            <t-option value="digital" label="状态量" />
+            <t-option value="offline" label="数据静默" />
+          </t-select>
+        </div>
+        <div class="ac-row" v-if="alarmRow.alarm.type === 'high' || alarmRow.alarm.type === 'range'">
+          <label>上限</label>
+          <t-input-number v-model="alarmRow.alarm.high" theme="normal" :disabled="!alarmRow.alarm.enabled" />
+        </div>
+        <div class="ac-row" v-if="alarmRow.alarm.type === 'low' || alarmRow.alarm.type === 'range'">
+          <label>下限</label>
+          <t-input-number v-model="alarmRow.alarm.low" theme="normal" :disabled="!alarmRow.alarm.enabled" />
+        </div>
+        <div class="ac-row" v-if="alarmRow.alarm.type === 'digital'">
+          <label>触发值</label>
+          <t-input
+            v-model="alarmTriggerText"
+            :disabled="!alarmRow.alarm.enabled"
+            placeholder="true / 1 / alarm 等"
+            style="width: 180px"
+          />
+        </div>
+        <div class="ac-row">
+          <label>级别</label>
+          <t-select v-model="alarmRow.alarm.level" :disabled="!alarmRow.alarm.enabled" style="width: 180px">
+            <t-option value="critical" label="严重" />
+            <t-option value="warning" label="警告" />
+            <t-option value="info" label="提示" />
+          </t-select>
+        </div>
+        <div class="ac-row" v-if="alarmRow.alarm.type !== 'offline'">
+          <label>恢复死区</label>
+          <t-input-number v-model="alarmRow.alarm.hysteresis" theme="normal" :min="0" :disabled="!alarmRow.alarm.enabled" />
+        </div>
+        <div class="ac-row" v-if="alarmRow.alarm.type !== 'offline'">
+          <label>触发去抖 (ms)</label>
+          <t-input-number v-model="alarmRow.alarm.minDurationMs" theme="normal" :min="0" :step="500" :disabled="!alarmRow.alarm.enabled" />
+        </div>
+        <div class="ac-row">
+          <label>自定义文案</label>
+          <t-input v-model="alarmRow.alarm.message" :disabled="!alarmRow.alarm.enabled" placeholder="留空自动生成" />
+        </div>
+        <div class="ac-tip">
+          报警在运行页实时评估：超限/状态/静默触发事件，可确认、查询历史并导出；offline 类型在数据源在线但该点位超时未上报时触发。
+        </div>
+        <div class="ac-actions">
+          <t-button size="small" variant="outline" @click="alarmVisible = false">取消</t-button>
+          <t-button size="small" theme="primary" @click="confirmAlarm">确定</t-button>
+        </div>
+      </div>
+    </t-dialog>
 
     <t-dialog
       v-model:visible="importVisible"
@@ -376,6 +500,15 @@ function wd(ds: Datasource): { timeoutMs: number } {
   return anyDs.watchdog;
 }
 
+/** 数据源级通信故障报警配置（确保存在；默认关闭） */
+function ca(ds: Datasource): { enabled: boolean; level: string; message: string } {
+  const anyDs = ds as any;
+  if (!anyDs.commAlarm || typeof anyDs.commAlarm !== 'object') {
+    anyDs.commAlarm = { enabled: false, level: 'critical', message: '' };
+  }
+  return anyDs.commAlarm;
+}
+
 function commit(ds: Datasource, needReload = true) {
   saveDatasource(ds, needReload);
 }
@@ -428,6 +561,54 @@ function delPoint(ds: Datasource, key: string) {
   storeRemovePoint(ds.id, key);
 }
 
+// ---- 点位报警配置 ----
+const alarmVisible = ref(false);
+const alarmDs = ref<Datasource | null>(null);
+const alarmRow = ref<any>(null);
+const alarmTriggerText = ref('');
+
+/** 点位是否已启用报警（DataPoint 类型未声明 alarm 字段，运行态读取） */
+function hasAlarm(row: any): boolean {
+  return !!row?.alarm?.enabled;
+}
+
+function openAlarm(ds: Datasource, row: any) {
+  alarmDs.value = ds;
+  alarmRow.value = row;
+  if (!row.alarm || typeof row.alarm !== 'object') {
+    row.alarm = { enabled: false, type: 'high', level: 'warning', hysteresis: 0, minDurationMs: 0 };
+  }
+  alarmTriggerText.value =
+    row.alarm.triggerValue === undefined || row.alarm.triggerValue === null
+      ? ''
+      : String(row.alarm.triggerValue);
+  alarmVisible.value = true;
+}
+
+function confirmAlarm() {
+  if (!alarmRow.value) return;
+  const a = alarmRow.value.alarm;
+  if (a.type === 'digital') {
+    const txt = alarmTriggerText.value.trim();
+    a.triggerValue = txt === 'true' ? true : txt === 'false' ? false : txt !== '' && Number.isFinite(Number(txt)) ? Number(txt) : txt;
+  }
+  if (!a.enabled) {
+    delete alarmRow.value.alarm; // 不保留无效配置，保持图纸 JSON 干净
+  }
+  if (alarmDs.value) commit(alarmDs.value, false);
+  alarmVisible.value = false;
+  void MessagePlugin.success(a.enabled ? '报警配置已保存（运行页重新打开后生效）' : '已清除报警配置');
+}
+
+/** 历史归档配置（确保存在） */
+function hs(ds: Datasource): { enabled: boolean; intervalMs: number } {
+  const anyDs = ds as any;
+  if (!anyDs.history || typeof anyDs.history !== 'object') {
+    anyDs.history = { enabled: false, intervalMs: 5000 };
+  }
+  return anyDs.history;
+}
+
 onMounted(() => {
   loadDatasources();
   if (store.datasources.length) expanded.value = ['0'];
@@ -477,9 +658,14 @@ emitter.on('open', () => {
   }
   .pt-line {
     display: grid;
-    grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.85fr) 28px;
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr) 44px 28px;
     gap: 4px;
     align-items: center;
+  }
+  .pt-line .alarm-btn {
+    padding: 0 2px;
+    font-size: 11px;
+    &.has-alarm { color: var(--td-warning-color, #e37318); font-weight: 600; }
   }
   .pt-line :deep(.t-select__wrap), .pt-line :deep(.t-input__wrap), .pt-card :deep(.t-input__wrap) { width: 100%; min-width: 0; }
   .test-conn-result {
@@ -519,6 +705,28 @@ emitter.on('open', () => {
 
 <style lang="postcss">
 /* t-dialog 挂载到 body，弹窗内部样式需全局作用域 */
+.alarm-config-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12px;
+  .ac-row {
+    display: grid;
+    grid-template-columns: 96px minmax(0, 1fr);
+    align-items: center;
+    gap: 8px;
+    > label { font-weight: 600; color: var(--color-text-secondary); }
+  }
+  .ac-tip {
+    padding: 6px 8px;
+    background: rgba(69, 131, 255, 0.06);
+    border-left: 2px solid var(--color-primary);
+    border-radius: 0 4px 4px 0;
+    line-height: 1.6;
+    color: var(--color-desc);
+  }
+  .ac-actions { display: flex; justify-content: flex-end; gap: 8px; }
+}
 .csv-import-dialog {
   display: flex;
   flex-direction: column;

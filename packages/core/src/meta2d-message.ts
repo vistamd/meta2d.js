@@ -68,6 +68,7 @@ export const messageFns: { [key: number]: Function } = {
   [WorkerMessage.TextAutoSize]: onTextAutoSize,
   [WorkerMessage.DrawingLine]: onDrawingLine,
   [WorkerMessage.MessageCallback]: onMessageCallback,
+  [WorkerMessage.RawValueCallback]: onRawValueCallback,
   [WorkerMessage.ToPng]: onToPng,
   [WorkerMessage.Magnifier]: onMagnifier,
   [WorkerMessage.RenderAnimation]: onRenderAnimation,
@@ -1575,6 +1576,13 @@ function onMessageCallback(this: Meta2d, e: MessageEvent) {
   }
 
   this.setValue(e.data.values, e.data.options);
+}
+
+/** 通信 worker 回传的数据点原始值（未按图元绑定过滤）→ rawValueUpdate 事件 */
+function onRawValueCallback(this: Meta2d, e: MessageEvent) {
+  if (this.options.mode === Mode.Edit) return;
+  if (!Array.isArray(e.data.values) || !e.data.values.length) return;
+  this.emitter.emit('rawValueUpdate', e.data.values);
 }
 
 function onMagnifier(this: Meta2d, e: MessageEvent) {

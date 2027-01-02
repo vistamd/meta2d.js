@@ -67,4 +67,5 @@ export enum WorkerMessage {
   DataChunkDone, // render / calc → 主线程：一批 DataChunk 处理完（分批打开的背压）
   AnimRendered, // render → 主线程 → calc：一批 RenderAnimation 已画完（动画背压，见 calc/animate.ts 的 animInFlight）
   AddVectors,
+  RawValueCallback, // 通信 worker → 主线程：数据点原始值（未按图元绑定过滤），供报警/历史等与画面解耦的消费者
 }
