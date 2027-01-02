@@ -23,12 +23,16 @@
 - **前端编辑锁**：新增 `services/editLock.ts`（获取 / 30s 心跳续期 / 页面卸载 `keepalive` 释放 / 接管）；`Header.vue` 编辑器打开服务端图纸自动加锁，他人持锁显示横幅并**软只读**（拦截「保存到服务端」「发布当前版本」并提示）；`admin` 显示「接管编辑」按钮。核心画布无全局只读 API，真正防覆盖写仍由 `baseVersion` 乐观锁兜底。
 - **文档**：操作手册新增 4.11「编辑锁与协同」；验收清单新增 D9。
 
+### 其他
+- **仓库行尾归一化为 LF**：新增 `.gitattributes`（`* text=auto eol=lf`，`*.bat` / `*.cmd` 预留 CRLF），42 个 CRLF + 4 个混合行尾文本文件统一转 LF。纯行尾改动、无逻辑变更（`git diff --ignore-cr-at-eol` 仅剩 `.gitattributes`），消除 Windows 检出产生的「仅行尾符」diff 噪声。
+
 ### 验证
 - 服务端单测新增 `auth.test.mjs`：哈希/规范化/会话 TTL、三驱动 users 契约、HTTP 鉴权全链（401/403/审计 actor/最后 admin 保护/注销失效），含 PostgreSQL 实库。
 - 服务端单测新增 `edit-lock.test.mjs`：规范化/TTL 判定、三驱动 `edit_locks` 契约（获取/冲突/续期/过期/释放/接管）、HTTP 角色矩阵 + 409 holder + 接管审计 + auth off 匿名兼容，含 PostgreSQL 实库。
 - E2E 新增 `auth-e2e.mjs`（A18，纳入默认回归）：UI 401 自动弹窗 → op1 登录 → 历史归档写通 → 角色矩阵 → 审计 actor → 注销失效；`YWCS_ADMIN_PASSWORD` 引导与默认密码拒绝。
 - E2E 新增 `lock-e2e.mjs`（A19，纳入默认回归）：eng1 加锁 → eng2 编辑器横幅 + 保存被拦截（版本不变）→ admin UI 接管 + 审计 → 接管后保存恢复 → 被接管方 409 → 释放后锁为空。
 - 版本 0.7.0（VERSION + 三包）。
+- 行尾归一化：索引 eol 分布 `i/lf 433 / i/-text 34 / i/none 7`（CRLF 与 mixed 均为 0）；归一化前后树级 `--ignore-cr-at-eol` 差异仅 `.gitattributes`；`node scripts/version.mjs check` PASS。
 
 ## [0.6.0] - 2027-01-02
 
