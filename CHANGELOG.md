@@ -4,7 +4,9 @@
 
 ## [Unreleased]
 
-## [0.7.0-α] - 2027-01-02
+## [0.7.0] - 2027-01-02
+
+> α 批次（M1 用户体系与强认证）；β 将追加 M2 编辑锁 / M3 冲突增强，γ 追加 M4 多实例 / M5 遗留项。
 
 ### 新增（M1 用户体系与强认证）
 - **用户表三驱动持久化**：`users` 存储（file `data/users.json` / sqlite `users` 表 / pg `users` 表同契约：username 唯一主键、passwordHash、role、createdAt/createdBy），方法 `listUsers / getUserByUsername / createUser / updateUserPassword / updateUserRole / deleteUser / getUserAuth`（登录版含哈希，不越出存储层），纳入三驱动契约单测。
