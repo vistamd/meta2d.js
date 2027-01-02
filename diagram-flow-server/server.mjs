@@ -307,9 +307,47 @@ export function createServer(options = {}) {
             from: url.searchParams.get('from') || undefined,
             to: url.searchParams.get('to') || undefined,
             limit: url.searchParams.get('limit') || undefined,
+            offset: url.searchParams.get('offset') || undefined,
           });
           return send(res, 200, result, headers);
         }
+      }
+
+      // 报警搁置：/api/drawings/:id/alarm-shelves（ISA-18.2 shelve）
+      const shelveMatch = pathname.match(/^\/api\/drawings\/([^/]+)\/alarm-shelves$/);
+      if (shelveMatch) {
+        const id = decodeURIComponent(shelveMatch[1]);
+        assertSafeId(id, 'drawingId');
+        if (req.method === 'GET') {
+          return send(res, 200, await store.listAlarmShelves(id), headers);
+        }
+        if (req.method === 'POST') {
+          const body = await readBody(req);
+          if (!body.dsId || !body.pointKey) return send(res, 400, { error: 'dsId and pointKey required' }, headers);
+          const result = await store.setAlarmShelve(id, { dsId: body.dsId, pointKey: body.pointKey, hours: body.hours, by: body.by ?? actor });
+          await audit({
+            site: result.site,
+            drawingId: id,
+            action: 'alarm.shelve',
+            detail: { dsId: body.dsId, pointKey: body.pointKey, by: body.by ?? actor, hours: body.hours ?? null },
+          });
+          return send(res, 201, result, headers);
+        }
+      }
+      const shelveDelMatch = pathname.match(/^\/api\/drawings\/([^/]+)\/alarm-shelves\/([^/]+)\/([^/]+)$/);
+      if (shelveDelMatch && req.method === 'DELETE') {
+        const id = decodeURIComponent(shelveDelMatch[1]);
+        assertSafeId(id, 'drawingId');
+        const dsId = decodeURIComponent(shelveDelMatch[2]);
+        const pointKey = decodeURIComponent(shelveDelMatch[3]);
+        const result = await store.removeAlarmShelve(id, dsId, pointKey);
+        await audit({
+          site: result.site,
+          drawingId: id,
+          action: 'alarm.unshelve',
+          detail: { dsId, pointKey, by: actor },
+        });
+        return send(res, 200, result, headers);
       }
 
       // 历史点位：/api/drawings/:id/history

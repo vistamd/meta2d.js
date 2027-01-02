@@ -225,6 +225,75 @@ async function runAlarmSuite(driver) {
     ).json();
     assert.equal(commClose.state, 'cleared_acked');
 
+    // 分页（P1-7）：批量写入 25 条历史事件后按 limit=10 翻页，无重叠且 total 一致
+    const now0 = Date.now();
+    const batch = Array.from({ length: 25 }, (_, i) => ({
+      dsId: 'plc',
+      pointKey: 'TE101',
+      type: 'high',
+      level: 'warning',
+      message: `分页事件 ${i}`,
+      startedAt: now0 - (i + 1) * 1000, // 递减 → startedAt DESC 时 message 依次为 0,1,2…
+    }));
+    await fetch(`${base}/api/drawings/${id}/alarm-events`, {
+      method: 'POST',
+      ...jsonInit({ events: batch }),
+    });
+    const page1 = await (await fetch(`${base}/api/drawings/${id}/alarm-events?limit=10&offset=0`)).json();
+    const page2 = await (await fetch(`${base}/api/drawings/${id}/alarm-events?limit=10&offset=10`)).json();
+    const page3 = await (await fetch(`${base}/api/drawings/${id}/alarm-events?limit=10&offset=20`)).json();
+    const allQ = await (await fetch(`${base}/api/drawings/${id}/alarm-events?limit=100`)).json();
+    assert.equal(allQ.total, page1.total);
+    assert.ok(page1.total >= 28); // 25 批量 + 此前写入 ≥3
+    assert.equal(page1.items.length, 10);
+    assert.equal(page2.items.length, 10);
+    assert.ok(page3.items.length >= 1);
+    const ids = new Set([...page1.items, ...page2.items, ...page3.items].map((x) => x.id));
+    assert.equal(ids.size, page1.items.length + page2.items.length + page3.items.length); // 无重叠
+    // 页序连续：page2 首条应是 page1 之后紧接的一条
+    const seq = [...page1.items, ...page2.items, ...page3.items].map((x) => x.startedAt);
+    for (let i = 1; i < seq.length; i++) assert.ok(seq[i - 1] >= seq[i], '分页应保持 startedAt DESC');
+
+    // 搁置（P2 shelve）：创建 → 列表 → 点位级去重 → 解除 → 审计
+    const shelveRes = await (
+      await fetch(`${base}/api/drawings/${id}/alarm-shelves`, {
+        method: 'POST',
+        ...jsonInit({ dsId: 'plc', pointKey: 'TE101', by: 'op-a', hours: 4 }),
+      })
+    ).json();
+    assert.equal(shelveRes.total, 1);
+    assert.equal(shelveRes.items[0].pointKey, 'TE101');
+    assert.equal(shelveRes.items[0].by, 'op-a');
+    assert.ok(shelveRes.items[0].until > Date.now()); // 4h 后到期
+    assert.ok(shelveRes.site);
+    // 同点位重复搁置 = 覆盖，不叠加
+    const shelveRes2 = await (
+      await fetch(`${base}/api/drawings/${id}/alarm-shelves`, {
+        method: 'POST',
+        ...jsonInit({ dsId: 'plc', pointKey: 'TE101' }),
+      })
+    ).json();
+    assert.equal(shelveRes2.total, 1);
+    // 非法请求
+    const badShelve = await fetch(`${base}/api/drawings/${id}/alarm-shelves`, {
+      method: 'POST',
+      ...jsonInit({ dsId: 'plc' }),
+    });
+    assert.equal(badShelve.status, 400);
+    // 解除
+    const unshelve = await (
+      await fetch(`${base}/api/drawings/${id}/alarm-shelves/plc/TE101`, { method: 'DELETE' })
+    ).json();
+    assert.equal(unshelve.total, 0);
+    // 二次解除 404
+    const unshelve2 = await fetch(`${base}/api/drawings/${id}/alarm-shelves/plc/TE101`, { method: 'DELETE' });
+    assert.equal(unshelve2.status, 404);
+    // 审计：shelve 与 unshelve 各留一条
+    const shelveAudit = await (await fetch(`${base}/api/audit?action=alarm.shelve&drawingId=${id}`)).json();
+    assert.ok(shelveAudit.items.some((x) => x.action === 'alarm.shelve'));
+    const unshelveAudit = await (await fetch(`${base}/api/audit?action=alarm.unshelve&drawingId=${id}`)).json();
+    assert.ok(unshelveAudit.items.some((x) => x.action === 'alarm.unshelve'));
+
     // 删除图纸：报警与历史同步清理
     await fetch(`${base}/api/drawings/${id}`, { method: 'DELETE' });
     const after = await fetch(`${base}/api/drawings/${id}/alarm-events`);

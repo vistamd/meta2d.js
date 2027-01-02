@@ -23,6 +23,7 @@ import {
   normalizeHistoryPoints,
   normalizeHistoryFilter,
   matchHistoryPoint,
+  normalizeAlarmShelve,
   historyRetentionCutoff,
   HISTORY_POINTS_CAP,
   alarmStateOf,
@@ -146,6 +147,15 @@ export class SqliteStore {
       );
       CREATE INDEX IF NOT EXISTS idx_alarm_drawing ON alarm_events(drawing_id, started_at DESC);
       CREATE INDEX IF NOT EXISTS idx_alarm_key ON alarm_events(drawing_id, point_key);
+      CREATE TABLE IF NOT EXISTS alarm_shelves (
+        drawing_id TEXT NOT NULL,
+        ds_id TEXT NOT NULL,
+        point_key TEXT NOT NULL,
+        until INTEGER NOT NULL,
+        by TEXT,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (drawing_id, ds_id, point_key)
+      );
       CREATE TABLE IF NOT EXISTS history_points (
         drawing_id TEXT NOT NULL,
         point_key TEXT NOT NULL,
@@ -552,11 +562,13 @@ export class SqliteStore {
       const row = this.db.prepare('SELECT * FROM alarm_events WHERE drawing_id = ? AND id = ?').get(drawingId, eventId);
       if (!row) throw httpError(404, 'Alarm event not found');
       if (!row.ack_at) {
+        const ts = Date.now();
+        const ackBy = by ? String(by).slice(0, 64) : null;
         this.db
           .prepare('UPDATE alarm_events SET ack_at = ?, ack_by = ? WHERE id = ?')
-          .run(Date.now(), by ? String(by).slice(0, 64) : null, eventId);
-        row.ack_at = Date.now();
-        row.ack_by = by ? String(by).slice(0, 64) : null;
+          .run(ts, ackBy, eventId);
+        row.ack_at = ts;
+        row.ack_by = ackBy;
       }
       return this.alarmRowToEvent(row);
     });
@@ -603,7 +615,69 @@ export class SqliteStore {
       .prepare('SELECT * FROM alarm_events WHERE drawing_id = ? ORDER BY started_at DESC LIMIT ?')
       .all(drawingId, ALARM_EVENTS_CAP);
     const all = rows.map((r) => this.alarmRowToEvent(r)).filter((ev) => matchAlarmEvent(ev, f));
-    return { items: all.slice(0, f.limit), total: all.length };
+    return { items: all.slice(f.offset, f.offset + f.limit), total: all.length };
+  }
+
+  // ---- 报警搁置（shelve）----
+
+  /** 新增/刷新搁置（同 dsId+pointKey 覆盖）；返回 site 与当前全量有效搁置 */
+  async setAlarmShelve(drawingId, item) {
+    return this.tx(() => {
+      const row = this.readRow(drawingId);
+      const site = row?.site || null;
+      const now = Date.now();
+      const norm = normalizeAlarmShelve(item, now);
+      if (!norm) {
+        const e = new Error('dsId and pointKey are required');
+        e.status = 400;
+        throw e;
+      }
+      // 惰性清理过期
+      this.db.prepare('DELETE FROM alarm_shelves WHERE drawing_id = ? AND until > 0 AND until <= ?').run(drawingId, now);
+      this.db
+        .prepare(
+          `INSERT INTO alarm_shelves (drawing_id, ds_id, point_key, until, by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(drawing_id, ds_id, point_key)
+           DO UPDATE SET until = excluded.until, by = excluded.by, created_at = excluded.created_at`
+        )
+        .run(drawingId, norm.dsId, norm.pointKey, norm.until, norm.by, norm.createdAt);
+      return { site, ...this.listShelvesUnlocked(drawingId, now) };
+    });
+  }
+
+  /** 解除搁置；不存在时 404 */
+  async removeAlarmShelve(drawingId, dsId, pointKey) {
+    return this.tx(() => {
+      const row = this.readRow(drawingId);
+      const site = row?.site || null;
+      const now = Date.now();
+      const del = this.db
+        .prepare('DELETE FROM alarm_shelves WHERE drawing_id = ? AND ds_id = ? AND point_key = ?')
+        .run(drawingId, String(dsId), String(pointKey));
+      if (!del.changes) throw httpError(404, 'Shelve not found');
+      return { site, ...this.listShelvesUnlocked(drawingId, now) };
+    });
+  }
+
+  /** 列出有效搁置（过期条目惰性剔除） */
+  async listAlarmShelves(drawingId) {
+    const row = this.readRow(drawingId);
+    return { site: row?.site || null, ...this.listShelvesUnlocked(drawingId, Date.now()) };
+  }
+
+  listShelvesUnlocked(drawingId, now) {
+    const before = this.db
+      .prepare('SELECT COUNT(*) AS c FROM alarm_shelves WHERE drawing_id = ? AND until > 0 AND until <= ?')
+      .get(drawingId, now).c;
+    if (before > 0) {
+      this.db.prepare('DELETE FROM alarm_shelves WHERE drawing_id = ? AND until > 0 AND until <= ?').run(drawingId, now);
+    }
+    const rows = this.db
+      .prepare('SELECT ds_id, point_key, until, by, created_at FROM alarm_shelves WHERE drawing_id = ? ORDER BY created_at DESC')
+      .all(drawingId);
+    const items = rows.map((r) => ({ dsId: r.ds_id, pointKey: r.point_key, until: r.until, by: r.by, createdAt: r.created_at }));
+    return { items, total: items.length };
   }
 
   // ---- 历史点位 ----

@@ -20,6 +20,7 @@ import {
   normalizeHistoryPoints,
   normalizeHistoryFilter,
   matchHistoryPoint,
+  normalizeAlarmShelve,
   historyRetentionCutoff,
   HISTORY_POINTS_CAP,
   alarmStateOf,
@@ -192,6 +193,15 @@ export class PostgresStore {
         );
         CREATE INDEX IF NOT EXISTS idx_alarm_drawing ON alarm_events(drawing_id, started_at DESC);
         CREATE INDEX IF NOT EXISTS idx_alarm_key ON alarm_events(drawing_id, point_key);
+        CREATE TABLE IF NOT EXISTS alarm_shelves (
+          drawing_id TEXT NOT NULL REFERENCES drawings(id) ON DELETE CASCADE,
+          ds_id TEXT NOT NULL,
+          point_key TEXT NOT NULL,
+          until BIGINT NOT NULL,
+          by TEXT,
+          created_at BIGINT NOT NULL,
+          PRIMARY KEY (drawing_id, ds_id, point_key)
+        );
         CREATE TABLE IF NOT EXISTS history_points (
           drawing_id TEXT NOT NULL REFERENCES drawings(id) ON DELETE CASCADE,
           point_key TEXT NOT NULL,
@@ -789,12 +799,97 @@ export class PostgresStore {
     );
     const total = Number(countRes.rows[0].c);
     const limitIdx = params.length + 1;
-    const { rows } = await this.pool.query(
+    const rowsAll = await this.pool.query(
       `SELECT * FROM alarm_events${whereSql} ORDER BY started_at DESC LIMIT $${limitIdx}`,
-      [...params, f.limit]
+      [...params, ALARM_EVENTS_CAP]
     );
-    const all = rows.map((r) => this.alarmRowToEvent(r)).filter((ev) => matchAlarmEvent(ev, f));
-    return { items: all, total };
+    const all = rowsAll.rows.map((r) => this.alarmRowToEvent(r)).filter((ev) => matchAlarmEvent(ev, f));
+    return { items: all.slice(f.offset, f.offset + f.limit), total };
+  }
+
+  // ---- 报警搁置（shelve）----
+
+  /** 新增/刷新搁置（同 dsId+pointKey 覆盖）；返回当前全量有效搁置 */
+  async setAlarmShelve(drawingId, item) {
+    await this.init();
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // 行锁防并发覆盖（与报警写入同口径），同时校验图纸存在
+      const own = await client.query('SELECT id, site FROM drawings WHERE id = $1 FOR UPDATE', [drawingId]);
+      if (!own.rows.length) throw httpError(404, 'Drawing not found');
+      const site = own.rows[0].site || null;
+      const now = Date.now();
+      const norm = normalizeAlarmShelve(item, now);
+      if (!norm) {
+        const e = new Error('dsId and pointKey are required');
+        e.status = 400;
+        throw e;
+      }
+      // 惰性清理过期
+      await client.query('DELETE FROM alarm_shelves WHERE drawing_id = $1 AND until > 0 AND until <= $2', [drawingId, now]);
+      await client.query(
+        `INSERT INTO alarm_shelves (drawing_id, ds_id, point_key, until, by, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (drawing_id, ds_id, point_key)
+         DO UPDATE SET until = EXCLUDED.until, by = EXCLUDED.by, created_at = EXCLUDED.created_at`,
+        [drawingId, norm.dsId, norm.pointKey, norm.until, norm.by, norm.createdAt]
+      );
+      const result = await this.listShelvesUnlocked(drawingId, now, client);
+      await client.query('COMMIT');
+      return { site, ...result };
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* 忽略回滚失败 */ }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** 解除搁置；不存在时 404 */
+  async removeAlarmShelve(drawingId, dsId, pointKey) {
+    await this.init();
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const own = await client.query('SELECT id, site FROM drawings WHERE id = $1 FOR UPDATE', [drawingId]);
+      if (!own.rows.length) throw httpError(404, 'Drawing not found');
+      const site = own.rows[0].site || null;
+      const now = Date.now();
+      const del = await client.query(
+        'DELETE FROM alarm_shelves WHERE drawing_id = $1 AND ds_id = $2 AND point_key = $3',
+        [drawingId, String(dsId), String(pointKey)]
+      );
+      if (!del.rowCount) throw httpError(404, 'Shelve not found');
+      const result = await this.listShelvesUnlocked(drawingId, now, client);
+      await client.query('COMMIT');
+      return { site, ...result };
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* 忽略回滚失败 */ }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** 列出有效搁置（过期条目惰性剔除） */
+  async listAlarmShelves(drawingId) {
+    await this.init();
+    const siteRes = await this.pool.query('SELECT site FROM drawings WHERE id = $1', [drawingId]);
+    if (!siteRes.rows.length) throw httpError(404, 'Drawing not found');
+    const result = await this.listShelvesUnlocked(drawingId, Date.now());
+    return { site: siteRes.rows[0].site || null, ...result };
+  }
+
+  async listShelvesUnlocked(drawingId, now, client = null) {
+    const q = (sql, params) => (client ? client.query(sql, params) : this.pool.query(sql, params));
+    await q('DELETE FROM alarm_shelves WHERE drawing_id = $1 AND until > 0 AND until <= $2', [drawingId, now]);
+    const { rows } = await q(
+      'SELECT ds_id, point_key, until, by, created_at FROM alarm_shelves WHERE drawing_id = $1 ORDER BY created_at DESC',
+      [drawingId]
+    );
+    const items = rows.map((r) => ({ dsId: r.ds_id, pointKey: r.point_key, until: Number(r.until), by: r.by, createdAt: Number(r.created_at) }));
+    return { items, total: items.length };
   }
 
   // ---- 历史点位 ----

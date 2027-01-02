@@ -20,6 +20,8 @@ export type LinkPointState = 'waiting' | 'online' | 'silent';
 
 export interface PointLinkStatus {
   key: string;
+  /** 点位名称（dataPoints[].name，未配置为空） */
+  name: string;
   state: LinkPointState;
   lastAt: number | null;
   agoMs: number | null;
@@ -67,6 +69,7 @@ export const linkState = reactive<{
 
 interface PointMeta {
   key: string;
+  name: string;
   timeoutMs: number;
 }
 
@@ -118,7 +121,7 @@ function buildIndex(m: Meta2d): void {
     for (const p of ds.dataPoints || []) {
       if (!p?.key) continue;
       // 点位可选 staleTimeoutMs：事件型点位可单独调大，未配置时沿用数据源超时阈值
-      points.push({ key: String(p.key), timeoutMs: clampTimeout(p.staleTimeoutMs, timeoutMs) });
+      points.push({ key: String(p.key), name: String(p.name || ''), timeoutMs: clampTimeout(p.staleTimeoutMs, timeoutMs) });
     }
     return {
       id: ds.id,
@@ -224,6 +227,7 @@ function tick(): void {
       }
       points.push({
         key: p.key,
+        name: p.name,
         state: pState,
         lastAt: prec?.lastAt ?? null,
         agoMs: prec ? Math.max(0, now - prec.lastAt) : null,

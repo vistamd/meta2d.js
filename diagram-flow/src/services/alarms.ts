@@ -33,6 +33,8 @@ export interface DsCommAlarm {
   enabled: boolean;
   level: AlarmLevel;
   message?: string;
+  /** 触发去抖：链路超时持续该毫秒数才生成事件（防抖动误报），默认 0 */
+  minDurationMs?: number;
 }
 
 export interface AlarmEvent {
@@ -113,6 +115,8 @@ export interface AlarmQueryFilter {
   from?: number;
   to?: number;
   limit?: number;
+  /** 跳过条数（分页，与 limit 搭配；排序恒为 startedAt DESC） */
+  offset?: number;
 }
 
 export function fetchAlarmEvents(drawingId: string, filter: AlarmQueryFilter = {}): Promise<{ items: AlarmEvent[]; total: number }> {
@@ -123,8 +127,38 @@ export function fetchAlarmEvents(drawingId: string, filter: AlarmQueryFilter = {
   if (filter.from !== undefined) q.set('from', String(filter.from));
   if (filter.to !== undefined) q.set('to', String(filter.to));
   if (filter.limit) q.set('limit', String(filter.limit));
+  if (filter.offset) q.set('offset', String(filter.offset));
   const qs = q.toString();
   return request(`/api/drawings/${enc(drawingId)}/alarm-events${qs ? `?${qs}` : ''}`);
+}
+
+// ---- 报警搁置（shelve，ISA-18.2）----
+
+export interface AlarmShelve {
+  dsId: string;
+  pointKey: string;
+  /** 到期毫秒时间戳；0 = 不过期（仅手动解除） */
+  until: number;
+  by: string | null;
+  createdAt: number;
+}
+
+export function listAlarmShelves(drawingId: string): Promise<{ site?: string; items: AlarmShelve[]; total: number }> {
+  return request(`/api/drawings/${enc(drawingId)}/alarm-shelves`);
+}
+
+/** 搁置点位报警；hours 缺省用服务端默认（SHELVE_TIMEOUT_HOURS，8h），0 = 不过期 */
+export function shelveAlarmPoint(drawingId: string, dsId: string, pointKey: string, opts: { hours?: number; by?: string } = {}): Promise<{ items: AlarmShelve[]; total: number }> {
+  return request(`/api/drawings/${enc(drawingId)}/alarm-shelves`, {
+    method: 'POST',
+    body: JSON.stringify({ dsId, pointKey, hours: opts.hours, by: opts.by }),
+  });
+}
+
+export function unshelveAlarmPoint(drawingId: string, dsId: string, pointKey: string): Promise<{ items: AlarmShelve[]; total: number }> {
+  return request(`/api/drawings/${enc(drawingId)}/alarm-shelves/${enc(dsId)}/${enc(pointKey)}`, {
+    method: 'DELETE',
+  });
 }
 
 export function pushHistoryPoints(drawingId: string, points: HistoryPoint[]): Promise<{ saved: number }> {

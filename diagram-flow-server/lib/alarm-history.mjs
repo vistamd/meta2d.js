@@ -85,6 +85,7 @@ export function normalizeAlarmFilter(filter = {}) {
     : undefined;
   const level = ALARM_LEVELS.includes(filter.level) ? filter.level : undefined;
   const limit = Math.max(1, Math.min(ALARM_MAX_LIMIT, Number(filter.limit) || 200));
+  const offset = Math.max(0, Math.min(100000, Math.round(Number(filter.offset) || 0)));
   return {
     status,
     level,
@@ -92,6 +93,7 @@ export function normalizeAlarmFilter(filter = {}) {
     from: Number.isFinite(Number(filter.from)) ? Number(filter.from) : undefined,
     to: Number.isFinite(Number(filter.to)) ? Number(filter.to) : undefined,
     limit,
+    offset,
   };
 }
 
@@ -145,6 +147,42 @@ export function matchHistoryPoint(p, f) {
   if (f.from !== undefined && p.t < f.from) return false;
   if (f.to !== undefined && p.t > f.to) return false;
   return true;
+}
+
+// ---- 报警搁置（shelve，ISA-18.2）----
+
+/**
+ * 搁置自动超时（小时）：SHELVE_TIMEOUT_HOURS 环境变量，默认 8（ISA-18.2 建议上限）。
+ * 0 表示不过期（仅手动解除）。
+ */
+export const SHELVE_TIMEOUT_HOURS = envInt('SHELVE_TIMEOUT_HOURS', 8, 0, 24 * 365);
+
+/** 搁置条目的唯一键（dsId + pointKey）；comm 事件以 dsId 同时充当 pointKey */
+export function shelveItemKey(item) {
+  return `${item?.dsId ?? ''}\u0000${item?.pointKey ?? ''}`;
+}
+
+/** 规范化搁置条目；非法返回 null。until 为绝对到期毫秒时间戳（0=不过期） */
+export function normalizeAlarmShelve(raw, now = Date.now()) {
+  if (!raw || typeof raw !== 'object') return null;
+  const dsId = String(raw.dsId || '');
+  const pointKey = String(raw.pointKey || '');
+  if (!dsId || !pointKey || dsId.length > 64 || pointKey.length > 64) return null;
+  let until = Number(raw.until);
+  if (!Number.isFinite(until) || until < 0) {
+    const hours = Number(raw.hours);
+    const base = Number.isFinite(hours) && hours > 0 ? hours : SHELVE_TIMEOUT_HOURS;
+    until = base > 0 ? now + base * 3600000 : 0;
+  } else {
+    until = Math.round(until);
+  }
+  const by = String(raw.by || '').slice(0, 64) || 'operator';
+  return { dsId, pointKey, until, by, createdAt: Math.round(Number(raw.createdAt) || now) };
+}
+
+/** 过滤已过期条目（until=0 表示不过期） */
+export function activeShelves(list, now = Date.now()) {
+  return (Array.isArray(list) ? list : []).filter((s) => s && (s.until === 0 || s.until > now));
 }
 
 export function validSite(site) {

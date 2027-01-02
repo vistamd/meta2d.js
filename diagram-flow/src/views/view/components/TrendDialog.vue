@@ -155,7 +155,7 @@ watch(visible, (v) => {
   if (!v) stopLive();
 });
 
-/** 可选点位：从链路监控的数据源点位取（运行页已配置点位全集） */
+/** 可选点位：从链路监控的数据源点位取（运行页已配置点位全集；显示 name(key)，P1-8） */
 const pointOptions = computed(() => {
   const out: Array<{ key: string; label: string }> = [];
   const seen = new Set<string>();
@@ -163,7 +163,7 @@ const pointOptions = computed(() => {
     for (const p of ds.points) {
       if (seen.has(p.key)) continue;
       seen.add(p.key);
-      out.push({ key: p.key, label: p.key });
+      out.push({ key: p.key, label: p.name ? `${p.name}（${p.key}）` : p.key });
     }
   }
   return out;

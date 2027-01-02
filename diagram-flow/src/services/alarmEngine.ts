@@ -16,12 +16,16 @@ import type { Meta2d } from '@meta2d/core';
 import { linkState } from './linkMonitor';
 import {
   type AlarmEvent,
+  type AlarmShelve,
   type PointAlarm,
   type DsCommAlarm,
   pushAlarmEvents,
   closeAlarmEvent,
   ackAlarmEventRemote,
   fetchAlarmEvents,
+  listAlarmShelves,
+  shelveAlarmPoint,
+  unshelveAlarmPoint,
   defaultAlarmMessage,
   defaultCommMessage,
   evalNumericAlarm,
@@ -41,14 +45,34 @@ export const alarmState = reactive<{
   events: RuntimeAlarmEvent[];
   /** 最近 200 条历史事件（面板历史 Tab 本轮运行缓存，完整历史走后端查询） */
   recentCleared: RuntimeAlarmEvent[];
+  /** 当前有效搁置列表（点位级，未过期） */
+  shelved: AlarmShelve[];
 }>({
   attached: false,
   events: [],
   recentCleared: [],
+  shelved: [],
 });
 
+/** 搁置默认时长（小时）；与后端 SHELVE_TIMEOUT_HOURS 默认一致 */
+export const SHELVE_HOURS_DEFAULT = 8;
+
+/** 操作员名（P1-8：确认/搁置审计落真实输入名；localStorage 记忆，默认 operator） */
+const OPERATOR_KEY = 'ywcs_operator';
+export function getOperatorName(): string {
+  return localStorage.getItem(OPERATOR_KEY)?.trim() || 'operator';
+}
+export function setOperatorName(name: string): void {
+  const v = name.trim().slice(0, 64);
+  if (v) localStorage.setItem(OPERATOR_KEY, v);
+  else localStorage.removeItem(OPERATOR_KEY);
+}
+
 export function unackCount(): number {
-  return alarmState.events.filter((e) => !e.ackAt).length + alarmState.recentCleared.filter((e) => !e.ackAt).length;
+  return (
+    alarmState.events.filter((e) => !e.ackAt && !isShelved(e.dsId, e.pointKey)).length +
+    alarmState.recentCleared.filter((e) => !e.ackAt && !isShelved(e.dsId, e.pointKey)).length
+  );
 }
 
 // ---- 配置索引 ----
@@ -78,6 +102,8 @@ interface CommRuntime {
   config: DsCommAlarm;
   /** 已生成事件的 id；无则未处于报警态 */
   eventId: string | null;
+  /** 超时首次满足时刻（minDurationMs 去抖用） */
+  pendingSince: number | null;
 }
 
 let meta: Meta2d | null = null;
@@ -92,6 +118,8 @@ let alarmIndex = new Map<string, AlarmMeta>();
 let runtimes = new Map<string, PointRuntime>();
 /** dsId -> 通信故障运行时 */
 let commRuntimes = new Map<string, CommRuntime>();
+/** `${dsId}\u0000${key}` -> 搁置条目（点位级；comm 事件 key 为 rtKey(dsId, dsId)） */
+let shelvedMap = new Map<string, AlarmShelve>();
 
 /** 最近值缓存：`${dsId}\u0000${pointKey}` -> { v, t }（供 historyRecorder 复用） */
 export const lastValues = new Map<string, { v: any; t: number }>();
@@ -129,7 +157,7 @@ function buildIndex(m: Meta2d): void {
       runtimes.set(k, { meta: m2, eventId: null, pendingSince: null, lastEval: null });
     }
   }
-  // 通信故障运行时：重建但保留进行中的事件 id（buildIndex 每 tick 执行）
+  // 通信故障运行时：重建但保留进行中的事件 id 与去抖起点（buildIndex 每 tick 执行）
   const nextComm = new Map<string, CommRuntime>();
   for (const ds of dss) {
     const cfg = (ds as any).commAlarm as DsCommAlarm | undefined;
@@ -140,9 +168,72 @@ function buildIndex(m: Meta2d): void {
       dsName: ds.name || ds.id,
       config: cfg,
       eventId: prev?.eventId ?? null,
+      pendingSince: prev?.pendingSince ?? null,
     });
   }
   commRuntimes = nextComm;
+}
+
+// ---- 搁置（shelve，ISA-18.2）----
+
+function isShelved(dsId: string, pointKey: string): boolean {
+  return shelvedMap.has(rtKey(dsId, pointKey));
+}
+
+/** 搁置到期清理（tick 调用）；返回是否有条目被移除 */
+function expireShelves(now: number): boolean {
+  let removed = false;
+  for (const [k, s] of shelvedMap) {
+    if (s.until > 0 && s.until <= now) {
+      shelvedMap.delete(k);
+      removed = true;
+    }
+  }
+  if (removed) alarmState.shelved = [...shelvedMap.values()];
+  return removed;
+}
+
+/** 点位是否被搁置（UI 查询：活动列表灰显与未确认计数排除） */
+export function isShelvedPoint(dsId: string, pointKey: string): boolean {
+  return isShelved(dsId, pointKey);
+}
+
+/** 搁置点位报警（UI 调用）：后端持久化 + 审计（后端模式），本地模式仅内存 */
+export async function shelvePoint(dsId: string, pointKey: string, hours?: number): Promise<void> {
+  const by = getOperatorName();
+  if (drawingId) {
+    const res = await shelveAlarmPoint(drawingId, dsId, pointKey, { hours, by });
+    shelvedMap = new Map(res.items.map((s) => [rtKey(s.dsId, s.pointKey), s]));
+  } else {
+    const h = Number(hours) > 0 ? Number(hours) : SHELVE_HOURS_DEFAULT;
+    const now = Date.now();
+    shelvedMap.set(rtKey(dsId, pointKey), { dsId, pointKey, until: now + h * 3600000, by, createdAt: now });
+  }
+  alarmState.shelved = [...shelvedMap.values()];
+}
+
+/** 解除搁置（UI 调用） */
+export async function unshelvePoint(dsId: string, pointKey: string): Promise<void> {
+  if (drawingId) {
+    const res = await unshelveAlarmPoint(drawingId, dsId, pointKey);
+    shelvedMap = new Map(res.items.map((s) => [rtKey(s.dsId, s.pointKey), s]));
+  } else {
+    shelvedMap.delete(rtKey(dsId, pointKey));
+  }
+  alarmState.shelved = [...shelvedMap.values()];
+  // 解除后立即重评估（offline/comm 判定在 tick）
+  tick();
+}
+
+async function loadShelves(): Promise<void> {
+  if (!drawingId) return;
+  try {
+    const res = await listAlarmShelves(drawingId);
+    shelvedMap = new Map((res.items || []).map((s) => [rtKey(s.dsId, s.pointKey), s]));
+    alarmState.shelved = [...shelvedMap.values()];
+  } catch (err) {
+    console.warn('[alarmEngine] load shelves failed:', (err as Error).message);
+  }
 }
 
 function makeLocalId(): string {
@@ -206,7 +297,7 @@ function evaluateValue(rt: PointRuntime, v: any, now: number): void {
   }
   rt.lastEval = verdict;
   if (verdict === 'trigger') {
-    if (rt.eventId) return; // 已在报警态
+    if (rt.eventId || isShelved(rt.meta.dsId, rt.meta.pointKey)) return; // 已在报警态 / 已搁置
     const dur = Number(alarm.minDurationMs) || 0;
     if (dur > 0) {
       if (rt.pendingSince === null) rt.pendingSince = now;
@@ -232,7 +323,7 @@ function handleRawValues(vals: Array<{ dsId: string; key: string; value: any }>)
   }
 }
 
-/** offline 报警：数据源在线但点位静默（linkMonitor 判定） */
+/** offline 报警：数据源在线但点位静默（linkMonitor 判定）；支持 minDurationMs 去抖 */
 function evaluateOffline(now: number): void {
   const silentByPoint = new Map<string, boolean>();
   for (const ds of linkState.datasources) {
@@ -241,11 +332,19 @@ function evaluateOffline(now: number): void {
   }
   for (const rt of runtimes.values()) {
     if (rt.meta.alarm.type !== 'offline') continue;
+    if (isShelved(rt.meta.dsId, rt.meta.pointKey)) continue;
     const silent = silentByPoint.get(rt.meta.pointKey) === true;
     if (silent && !rt.eventId) {
+      const dur = Number(rt.meta.alarm.minDurationMs) || 0;
+      if (dur > 0) {
+        if (rt.pendingSince === null) rt.pendingSince = now;
+        if (now - rt.pendingSince < dur) continue;
+      }
       raiseAlarm(rt, null, now);
     } else if (!silent && rt.eventId) {
       void closeAlarm(rt, now);
+    } else if (!silent) {
+      rt.pendingSince = null; // 恢复上报，去抖计时重置
     }
   }
 }
@@ -289,17 +388,27 @@ async function closeCommAlarm(cr: CommRuntime, now: number): Promise<void> {
   }
 }
 
-/** comm 报警：数据源级链路超时（linkMonitor state === 'timeout'），恢复上线即清警 */
+/** comm 报警：数据源级链路超时（linkMonitor state === 'timeout'），恢复上线即清警；支持 minDurationMs 去抖 */
 function evaluateComm(now: number): void {
   if (!commRuntimes.size) return;
   const stateByDs = new Map<string, string>();
   for (const ds of linkState.datasources) stateByDs.set(ds.id, ds.state);
   for (const cr of commRuntimes.values()) {
+    if (isShelved(cr.dsId, cr.dsId)) continue; // comm 事件 pointKey 用 dsId 占位
     const st = stateByDs.get(cr.dsId);
     if (st === 'timeout' && !cr.eventId) {
+      const dur = Number(cr.config.minDurationMs) || 0;
+      if (dur > 0) {
+        if (cr.pendingSince === null) cr.pendingSince = now;
+        if (now - cr.pendingSince < dur) continue;
+      }
+      cr.pendingSince = null;
       raiseCommAlarm(cr, now);
     } else if (st && st !== 'timeout' && cr.eventId) {
+      cr.pendingSince = null;
       void closeCommAlarm(cr, now);
+    } else if (st && st !== 'timeout') {
+      cr.pendingSince = null;
     }
   }
 }
@@ -310,9 +419,15 @@ function tick(): void {
   buildIndex(meta);
   void penCount;
   const now = Date.now();
+  expireShelves(now);
   // minDurationMs 去抖：条件持续满足的点位评估触发
   for (const rt of runtimes.values()) {
-    if (rt.pendingSince !== null && !rt.eventId && rt.lastEval === 'trigger') {
+    if (
+      rt.pendingSince !== null &&
+      !rt.eventId &&
+      rt.lastEval === 'trigger' &&
+      !isShelved(rt.meta.dsId, rt.meta.pointKey)
+    ) {
       const dur = Number(rt.meta.alarm.minDurationMs) || 0;
       if (dur > 0 && now - rt.pendingSince >= dur) raiseAlarm(rt, lastValues.get(rtKey(rt.meta.dsId, rt.meta.pointKey))?.v ?? null, now);
     }
@@ -398,6 +513,7 @@ export function startAlarmEngine(m: Meta2d, opts: { drawingId?: string | null } 
   alarmState.attached = true;
   tick();
   void restoreActive();
+  void loadShelves();
 }
 
 export function stopAlarmEngine(): void {
@@ -424,6 +540,8 @@ export function stopAlarmEngine(): void {
   alarmIndex = new Map();
   runtimes = new Map();
   commRuntimes = new Map();
+  shelvedMap = new Map();
+  alarmState.shelved = [];
   lastValues.clear();
   pendingRaise = [];
   pendingClose = [];
@@ -432,23 +550,26 @@ export function stopAlarmEngine(): void {
   alarmState.recentCleared = [];
 }
 
-/** 确认报警（UI 调用）：本地立即生效，后端持久化 */
-export async function ackAlarm(ev: RuntimeAlarmEvent, by = 'operator'): Promise<void> {
+/** 确认报警（UI 调用）：本地立即生效，后端持久化；by 缺省取操作员名（localStorage） */
+export async function ackAlarm(ev: RuntimeAlarmEvent, by?: string): Promise<void> {
   if (ev.ackAt) return;
+  const actor = by || getOperatorName();
   ev.ackAt = Date.now();
-  ev.ackBy = by;
+  ev.ackBy = actor;
   if (drawingId && !ev.id.startsWith('local_')) {
     try {
-      await ackAlarmEventRemote(drawingId, ev.id, by);
+      await ackAlarmEventRemote(drawingId, ev.id, actor);
     } catch (err) {
       console.warn('[alarmEngine] ack failed:', (err as Error).message);
     }
   }
 }
 
-/** 批量确认全部未确认报警（实时 + 本轮已恢复），返回确认条数 */
-export async function ackAll(by = 'operator'): Promise<number> {
-  const targets = [...alarmState.events, ...alarmState.recentCleared].filter((e) => !e.ackAt);
+/** 批量确认全部未确认报警（实时 + 本轮已恢复；搁置点位除外），返回确认条数 */
+export async function ackAll(by?: string): Promise<number> {
+  const targets = [...alarmState.events, ...alarmState.recentCleared].filter(
+    (e) => !e.ackAt && !isShelved(e.dsId, e.pointKey)
+  );
   let n = 0;
   for (const ev of targets) {
     try {

@@ -25,24 +25,37 @@
       <template v-if="tab === 'active'">
         <div class="active-toolbar">
           <span class="active-hint">活动 {{ alarmState.events.length }} · 本轮已恢复 {{ alarmState.recentCleared.length }}</span>
-          <t-button
-            size="small"
-            variant="outline"
-            class="ack-all-btn"
-            data-testid="ack-all-btn"
-            :disabled="unacked === 0 || ackingAll"
-            :loading="ackingAll"
-            @click="onAckAll"
-          >
-            全部确认{{ unacked > 0 ? `（${unacked}）` : '' }}
-          </t-button>
+          <span class="toolbar-right">
+            <t-button size="small" variant="text" theme="default" data-testid="operator-btn" @click="openOperator">
+              👤 {{ operatorName }}
+            </t-button>
+            <t-button
+              size="small"
+              variant="outline"
+              class="ack-all-btn"
+              data-testid="ack-all-btn"
+              :disabled="unacked === 0 || ackingAll"
+              :loading="ackingAll"
+              @click="onAckAll"
+            >
+              全部确认{{ unacked > 0 ? `（${unacked}）` : '' }}
+            </t-button>
+          </span>
+        </div>
+        <div v-if="alarmState.shelved.length" class="shelve-zone" data-testid="shelve-zone">
+          <div class="sub-title">已搁置（{{ alarmState.shelved.length }}）—— 到期前不触发新报警</div>
+          <div v-for="s in alarmState.shelved" :key="s.dsId + '\u0000' + s.pointKey" class="shelve-item">
+            <span class="meta">{{ shelveLabel(s) }}</span>
+            <span class="time">{{ s.until ? '到期 ' + fmtTime(s.until) : '不过期' }}</span>
+            <t-button size="small" variant="outline" @click="onUnshelve(s)">恢复</t-button>
+          </div>
         </div>
         <div v-if="!alarmState.events.length" class="empty">暂无活动报警</div>
         <div
           v-for="ev in alarmState.events"
           :key="ev.id"
           class="alarm-item"
-          :class="'lv-' + ev.level"
+          :class="['lv-' + ev.level, { 'is-shelved': isShelved(ev) }]"
           :data-pointkey="ev.pointKey"
         >
           <div class="row-1">
@@ -51,8 +64,9 @@
             <span class="msg">{{ ev.message }}</span>
           </div>
           <div class="row-2">
-            <span class="meta">{{ ev.dsName }}{{ ev.type !== 'comm' ? ' · ' + ev.pointKey : '' }}{{ ev.value !== null ? ' · ' + ev.value : '' }}</span>
+            <span class="meta">{{ ev.dsName }}{{ ev.type !== 'comm' ? ' · ' + pointLabel(ev) : '' }}{{ ev.value !== null ? ' · ' + ev.value : '' }}</span>
             <span class="time">{{ fmtTime(ev.startedAt) }}</span>
+            <t-button size="small" variant="text" theme="default" class="shelve-btn" @click="onShelve(ev)">搁置</t-button>
             <t-button
               size="small"
               variant="outline"
@@ -78,7 +92,7 @@
               <span class="msg">{{ ev.message }}</span>
             </div>
             <div class="row-2">
-              <span class="meta">{{ ev.dsName }} · {{ ev.pointKey }}</span>
+              <span class="meta">{{ ev.dsName }} · {{ pointLabel(ev) }}</span>
               <span class="time">{{ fmtTime(ev.startedAt) }} → {{ fmtTime(ev.endedAt || 0) }}</span>
               <t-button size="small" variant="outline" class="ack-btn" :disabled="!!ev.ackAt" @click="onAck(ev)">
                 {{ ev.ackAt ? '已确认' : '确认' }}
@@ -100,6 +114,8 @@
           <t-select v-model="queryLevel" size="small" clearable placeholder="级别" style="width: 100px">
             <t-option v-for="(label, lv) in LEVEL_LABEL" :key="lv" :value="lv" :label="label" />
           </t-select>
+          <t-button size="small" variant="text" theme="primary" @click="quickRange(0)">今天</t-button>
+          <t-button size="small" variant="text" theme="primary" @click="quickRange(24)">最近24h</t-button>
           <t-button size="small" theme="primary" @click="doQuery">查询</t-button>
           <t-button size="small" variant="outline" :disabled="!history.length" @click="exportCsv">
             导出 CSV
@@ -113,13 +129,32 @@
             <span class="msg">{{ ev.message }}</span>
           </div>
           <div class="row-2">
-            <span class="meta">{{ ev.dsName }}{{ ev.type !== 'comm' ? ' · ' + ev.pointKey : '' }}{{ ev.value !== null ? ' · ' + ev.value : '' }}</span>
+            <span class="meta">{{ ev.dsName }}{{ ev.type !== 'comm' ? ' · ' + pointLabel(ev) : '' }}{{ ev.value !== null ? ' · ' + ev.value : '' }}</span>
             <span class="time">{{ fmtTime(ev.startedAt) }}{{ ev.endedAt ? ' → ' + fmtTime(ev.endedAt) : '' }}</span>
           </div>
+        </div>
+        <div v-if="historyTotal > PAGE_SIZE" class="pager">
+          <t-pagination
+            v-model="page"
+            :page-size="PAGE_SIZE"
+            :total="historyTotal"
+            size="small"
+            :show-page-size="false"
+            :show-first-and-last-page-btn="true"
+            @change="onPageChange"
+          />
+          <span class="pager-total">共 {{ historyTotal }} 条</span>
         </div>
       </template>
     </div>
   </t-drawer>
+
+  <t-dialog v-model:visible="operatorVisible" header="操作员名" width="360px" @confirm="confirmOperator">
+    <div class="operator-form">
+      <t-input v-model="operatorInput" size="small" placeholder="确认/搁置审计将记录该名字" maxlength="64" />
+      <div class="operator-tip">保存在本机浏览器，交付环境接入用户体系后替换为真实身份。</div>
+    </div>
+  </t-dialog>
 </template>
 
 <script lang="ts" setup>
@@ -130,6 +165,11 @@ import {
   unackCount,
   ackAlarm,
   ackAll,
+  isShelvedPoint,
+  shelvePoint,
+  unshelvePoint,
+  getOperatorName,
+  setOperatorName,
 } from '../../../services/alarmEngine';
 import {
   fetchAlarmEvents,
@@ -138,6 +178,7 @@ import {
   alarmStateOf,
   type AlarmEvent,
   type AlarmLevel,
+  type AlarmShelve,
 } from '../../../services/alarms';
 
 const props = defineProps<{ drawingId?: string | null }>();
@@ -149,13 +190,58 @@ const unacked = computed(unackCount);
 const topLevel = computed<AlarmLevel>(() => {
   let top: AlarmLevel = 'info';
   for (const ev of [...alarmState.events, ...alarmState.recentCleared]) {
-    if (!ev.ackAt) {
+    if (!ev.ackAt && !isShelvedPoint(ev.dsId, ev.pointKey)) {
       if (ev.level === 'critical') return 'critical';
       if (ev.level === 'warning') top = 'warning';
     }
   }
   return top;
 });
+
+/** 报警项归属点位显示：name(key)；comm 事件无点位则用 dsName */
+function pointLabel(ev: AlarmEvent): string {
+  return ev.pointName ? `${ev.pointName}（${ev.pointKey}）` : ev.pointKey;
+}
+
+function isShelved(ev: AlarmEvent): boolean {
+  return isShelvedPoint(ev.dsId, ev.pointKey);
+}
+
+// ---- 操作员名（P1-8） ----
+const operatorName = ref(getOperatorName());
+const operatorVisible = ref(false);
+const operatorInput = ref('');
+function openOperator() {
+  operatorInput.value = operatorName.value;
+  operatorVisible.value = true;
+}
+function confirmOperator() {
+  setOperatorName(operatorInput.value);
+  operatorName.value = getOperatorName();
+  void MessagePlugin.success('操作员名已保存');
+}
+
+// ---- 搁置（P2 shelve） ----
+function shelveLabel(s: AlarmShelve): string {
+  const pointPart = s.pointKey === s.dsId ? '通信故障' : s.pointKey;
+  return `${s.dsId} · ${pointPart}（by ${s.by ?? '-'}）`;
+}
+async function onShelve(ev: AlarmEvent) {
+  try {
+    await shelvePoint(ev.dsId, ev.pointKey, undefined);
+    void MessagePlugin.success(`已搁置 ${pointLabel(ev)}（默认 8h 自动到期）`);
+  } catch (err) {
+    void MessagePlugin.error('搁置失败：' + (err as Error).message);
+  }
+}
+async function onUnshelve(s: AlarmShelve) {
+  try {
+    await unshelvePoint(s.dsId, s.pointKey);
+    void MessagePlugin.success('已恢复该点位报警');
+  } catch (err) {
+    void MessagePlugin.error('恢复失败：' + (err as Error).message);
+  }
+}
 
 function levelTheme(lv: AlarmLevel) {
   return lv === 'critical' ? 'danger' : lv === 'warning' ? 'warning' : 'info';
@@ -178,7 +264,7 @@ function fmtTime(ts: number) {
 }
 
 async function onAck(ev: AlarmEvent) {
-  await ackAlarm(ev as any, 'operator');
+  await ackAlarm(ev as any);
   void MessagePlugin.success('已确认');
 }
 
@@ -188,7 +274,7 @@ async function onAckAll() {
   if (ackingAll.value) return;
   ackingAll.value = true;
   try {
-    const n = await ackAll('operator');
+    const n = await ackAll();
     void MessagePlugin.success(`已批量确认 ${n} 条报警`);
   } catch (err) {
     void MessagePlugin.error('批量确认失败：' + (err as Error).message);
@@ -244,8 +330,11 @@ function criticalUnackCount(): number {
   return [...alarmState.events, ...alarmState.recentCleared].filter((e) => !e.ackAt && e.level === 'critical').length;
 }
 
-// ---- 历史查询 ----
+// ---- 历史查询（分页 + 快捷时间，P1-7） ----
+const PAGE_SIZE = 50;
 const history = ref<AlarmEvent[]>([]);
+const historyTotal = ref(0);
+const page = ref(1);
 const queried = ref(false);
 const queryLevel = ref<AlarmLevel | undefined>(undefined);
 const range = ref<string[]>([]);
@@ -261,6 +350,25 @@ function parseRange(): [number, number] | null {
   return null;
 }
 
+/** 快捷时间：hours=0 今天零点起；hours=24 最近 24h。选定后立即查询 */
+function quickRange(hours: number): void {
+  const now = new Date();
+  const to = new Date(now.getTime() + 60000); // 放宽 1min 容时钟偏差
+  let from: Date;
+  if (hours === 0) {
+    from = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  } else {
+    from = new Date(now.getTime() - hours * 3600000);
+  }
+  const fmt = (d: Date) => {
+    const p = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  };
+  range.value = [fmt(from), fmt(to)];
+  page.value = 1;
+  void doQuery();
+}
+
 async function doQuery() {
   if (!props.drawingId) {
     void MessagePlugin.warning('本地模式无报警历史，请使用后端图纸模式');
@@ -268,18 +376,26 @@ async function doQuery() {
   }
   const rg = parseRange();
   queriedRange.value = rg;
+  const offset = (page.value - 1) * PAGE_SIZE;
   try {
     const res = await fetchAlarmEvents(props.drawingId, {
       level: queryLevel.value,
       from: rg?.[0],
       to: rg?.[1],
-      limit: 300,
+      limit: PAGE_SIZE,
+      offset,
     });
     history.value = res.items || [];
+    historyTotal.value = res.total || 0;
     queried.value = true;
   } catch (err) {
     void MessagePlugin.error('查询失败：' + (err as Error).message);
   }
+}
+
+function onPageChange(p: number): void {
+  page.value = p;
+  void doQuery();
 }
 
 function exportCsv() {
@@ -393,6 +509,37 @@ defineExpose({ doQuery, history });
     justify-content: space-between;
     gap: 8px;
     .active-hint { color: var(--td-text-color-secondary, #666); }
+    .toolbar-right { display: inline-flex; align-items: center; gap: 6px; }
+  }
+  .shelve-zone {
+    border: 1px dashed var(--td-component-border, #e7e7e7);
+    border-radius: 4px;
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    .shelve-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      .meta { flex: 1; word-break: break-word; color: var(--td-text-color-secondary, #666); }
+      .time { white-space: nowrap; font-size: 11px; color: var(--td-text-color-placeholder, #aaa); }
+    }
+  }
+  .alarm-item.is-shelved { opacity: 0.5; .shelve-btn { display: none; } }
+  .pager {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    justify-content: flex-end;
+    .pager-total { font-size: 11px; color: var(--td-text-color-placeholder, #aaa); white-space: nowrap; }
+  }
+  .operator-form {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    .operator-tip { font-size: 11px; color: var(--td-text-color-placeholder, #aaa); }
   }
 }
 </style>

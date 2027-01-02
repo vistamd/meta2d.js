@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-02
+
+### 新增（批次 C：P1-7 / P1-8 / P2 shelve）
+- **报警历史分页与快捷时间**（P1-7）：`alarm-events` 查询支持 `offset` 分页（三驱动统一 `startedAt DESC` 排序口径，file 驱动补齐排序修复）；报警面板历史页新增分页条（每页 50 条、总数显示）与「今天 / 最近24h」快捷时间项。
+- **点位 name(key) 显示与操作员身份**（P1-8）：趋势点位下拉、报警列表显示 `name（key）`（linkMonitor 点位元数据补 name 字段）；确认人去硬编码——运行页可设置操作员名（localStorage 记忆，默认 `operator`），确认/批量确认/搁置审计统一落该名字。
+- **报警搁置 / 恢复**（P2，ISA-18.2 shelve）：点位级搁置（dsId+pointKey），搁置期间不触发新事件、活动列表灰显、未确认计数与报警条闪烁排除；后端三驱动持久化（file `shelves.json` / sqlite `alarm_shelves` 表 / pg `alarm_shelves` 表）+ 3 条 API（列表/搁置/解除）+ `alarm.shelve` / `alarm.unshelve` 审计；默认 8h 自动到期（`SHELVE_TIMEOUT_HOURS` 环境变量可配，0=不过期），过期条目读取路径惰性剔除。
+- **comm/offline 报警去抖**（P2 捎带）：`commAlarm.minDurationMs` 与 offline 报警 `minDurationMs` 生效——超时/静默持续该毫秒数才生成事件，防链路抖动误报。
+
+### 修复
+- sqlite `ackAlarmEvent` 二次调用 `Date.now()` 导致首次返回的 `ackAt` 与落库值可能相差 1ms（幂等断言边界缺陷）。
+- file 驱动 `listAlarmEvents` 缺 `startedAt DESC` 排序（乱序写入时与 sqlite/pg 结果不一致），统一三驱动分页口径。
+
+### 验证
+- 服务端单测三驱动全绿（新增 offset 分页、shelve 持久化/去重/解除/审计契约）；alarm-e2e 新增 A16（分页翻页无重叠）/ A17（搁置全链路：搁置期间不触发 → 解除恢复 → 审计留痕）。
+
 ## [0.5.0] - 2027-01-02
 
 ### 新增（批次 C 起步：P1-6 图库符号状态化）

@@ -15,6 +15,9 @@ import {
   normalizeHistoryPoints,
   normalizeHistoryFilter,
   matchHistoryPoint,
+  normalizeAlarmShelve,
+  shelveItemKey,
+  activeShelves,
   alarmStateOf,
   historyRetentionCutoff,
   ALARM_EVENTS_CAP,
@@ -96,6 +99,7 @@ export class DrawingStore {
     this.drawingsDir = path.join(this.dataDir, 'drawings');
     this.credentialsDir = path.join(this.dataDir, 'credentials');
     this.alarmsDir = path.join(this.dataDir, 'alarms');
+    this.shelvesDir = path.join(this.dataDir, 'shelves');
     this.historyDir = path.join(this.dataDir, 'history');
     /** 每图纸历史惰性清理节流：drawingId -> 上次保留期清理时间 */
     this.historyPurgeAt = new Map();
@@ -132,6 +136,7 @@ export class DrawingStore {
     await fs.mkdir(this.drawingsDir, { recursive: true });
     await fs.mkdir(this.credentialsDir, { recursive: true });
     await fs.mkdir(this.alarmsDir, { recursive: true });
+    await fs.mkdir(this.shelvesDir, { recursive: true });
     await fs.mkdir(this.historyDir, { recursive: true });
     this.migratedCredentials = await this.migrateCredentials();
   }
@@ -175,6 +180,10 @@ export class DrawingStore {
 
   alarmPath(drawingId) {
     return path.join(this.alarmsDir, `${assertSafeId(drawingId, 'drawingId')}.json`);
+  }
+
+  shelfPath(drawingId) {
+    return path.join(this.shelvesDir, `${assertSafeId(drawingId, 'drawingId')}.json`);
   }
 
   historyPath(drawingId) {
@@ -399,7 +408,7 @@ export class DrawingStore {
       await fs.unlink(this.drawingPath(id));
       // 清理该图纸的全部凭据与报警/历史数据
       const removed = await this.pruneCredentialsUnlocked(id, new Set());
-      for (const file of [this.alarmPath(id), this.historyPath(id)]) {
+      for (const file of [this.alarmPath(id), this.historyPath(id), this.shelfPath(id)]) {
         await fs.unlink(file).catch((err) => {
           if (err.code !== 'ENOENT') throw err;
         });
@@ -576,8 +585,77 @@ export class DrawingStore {
     } catch (err) {
       if (err.code !== 'ENOENT') throw err;
     }
-    const all = list.filter((it) => it && matchAlarmEvent(it, f));
-    return { items: all.slice(-f.limit).reverse(), total: all.length };
+    // 与 sqlite/pg 口径一致：startedAt DESC + offset 切片（SQL ORDER BY 同款）
+    const all = list
+      .filter((it) => it && matchAlarmEvent(it, f))
+      .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+    return { items: all.slice(f.offset, f.offset + f.limit), total: all.length };
+  }
+
+  // ---- 报警搁置（shelve）----
+
+  /** 新增/刷新搁置（同 dsId+pointKey 覆盖）；返回 site 与当前全量有效搁置 */
+  async setAlarmShelve(drawingId, item) {
+    return this.withLock(`shelves:${drawingId}`, async () => {
+      const rec = await this.readRecord(drawingId);
+      const now = Date.now();
+      const norm = normalizeAlarmShelve(item, now);
+      if (!norm) {
+        const e = new Error('dsId and pointKey are required');
+        e.status = 400;
+        throw e;
+      }
+      let list = [];
+      try {
+        const parsed = JSON.parse(await fs.readFile(this.shelfPath(drawingId), 'utf8'));
+        if (Array.isArray(parsed)) list = parsed;
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+      }
+      const k = shelveItemKey(norm);
+      list = activeShelves(list, now).filter((s) => shelveItemKey(s) !== k);
+      list.push(norm);
+      await writeJsonAtomic(this.shelfPath(drawingId), list);
+      return { site: rec.site, items: list, total: list.length };
+    });
+  }
+
+  /** 解除搁置；不存在时 404 */
+  async removeAlarmShelve(drawingId, dsId, pointKey) {
+    return this.withLock(`shelves:${drawingId}`, async () => {
+      const rec = await this.readRecord(drawingId);
+      const now = Date.now();
+      let list = [];
+      try {
+        const parsed = JSON.parse(await fs.readFile(this.shelfPath(drawingId), 'utf8'));
+        if (Array.isArray(parsed)) list = parsed;
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+      }
+      const k = shelveItemKey({ dsId, pointKey });
+      const next = activeShelves(list, now).filter((s) => shelveItemKey(s) !== k);
+      if (next.length === activeShelves(list, now).length) throw httpError(404, 'Shelve not found');
+      await writeJsonAtomic(this.shelfPath(drawingId), next);
+      return { site: rec.site, items: next, total: next.length };
+    });
+  }
+
+  /** 列出有效搁置（过期条目惰性剔除） */
+  async listAlarmShelves(drawingId) {
+    const rec = await this.readRecord(drawingId);
+    const now = Date.now();
+    let list = [];
+    try {
+      const parsed = JSON.parse(await fs.readFile(this.shelfPath(drawingId), 'utf8'));
+      if (Array.isArray(parsed)) list = parsed;
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+    const active = activeShelves(list, now);
+    if (active.length !== list.length) {
+      await writeJsonAtomic(this.shelfPath(drawingId), active).catch(() => {});
+    }
+    return { site: rec.site, items: active, total: active.length };
   }
 
   // ---- 历史点位（文件驱动：JSONL 追加写 + 惰性压实；同 (key,t) 后写胜出；容量/保留统一口径） ----

@@ -352,6 +352,73 @@ try {
     !!runImg && !!faultImg && !!stopImg && allAfterState.total === 4,
     JSON.stringify({ run: !!runImg, fault: !!faultImg, stop: !!stopImg, total: allAfterState.total }));
 
+  // A16：报警历史分页（P1-7）——批量写入 30 条历史事件，limit=10 三页翻页无重叠且 total 一致
+  const now16 = Date.now();
+  const batch16 = Array.from({ length: 30 }, (_, i) => ({
+    dsId: 'plc',
+    dsName: 'EMQX（报警验证）',
+    pointKey: 'TE101',
+    pointName: '一次供水温度',
+    type: 'high',
+    level: 'warning',
+    message: `分页历史事件 ${i}`,
+    startedAt: now16 - 3600000 - i * 1000, // 全部在过去，不干扰当前活动状态
+  }));
+  const pushed16 = await (await post(`/api/drawings/${created.id}/alarm-events`, { events: batch16 })).json();
+  const p1 = await (await fetch(`${API}/api/drawings/${created.id}/alarm-events?limit=10&offset=0`)).json();
+  const p2 = await (await fetch(`${API}/api/drawings/${created.id}/alarm-events?limit=10&offset=10`)).json();
+  const p3 = await (await fetch(`${API}/api/drawings/${created.id}/alarm-events?limit=10&offset=20`)).json();
+  const pAll = await (await fetch(`${API}/api/drawings/${created.id}/alarm-events?limit=100`)).json();
+  const ids16 = new Set([...p1.items, ...p2.items, ...p3.items].map((x) => x.id));
+  const seq16 = [...p1.items, ...p2.items, ...p3.items].map((x) => x.startedAt);
+  let descOk = true;
+  for (let i = 1; i < seq16.length; i++) if (seq16[i - 1] < seq16[i]) descOk = false;
+  check('A16', '报警历史分页（offset 翻页 3 页无重叠、页序 startedAt DESC、total 与全量一致）',
+    pushed16.items.length === 30 && p1.items.length === 10 && p2.items.length === 10 && p3.items.length === 10
+      && ids16.size === 30 && descOk && p1.total === pAll.total,
+    JSON.stringify({ total: p1.total, p1: p1.items.length, p2: p2.items.length, p3: p3.items.length, unique: ids16.size, desc: descOk }));
+
+  // A17：报警搁置（P2 shelve）——搁置 P101RUN 后触发条件满足不产生新事件，解除后恢复触发，审计留痕
+  const shelveRes = await (await post(`/api/drawings/${created.id}/alarm-shelves`, { dsId: 'plc', pointKey: 'P101RUN', by: 'e2e-op', hours: 2 })).json();
+  check('A17a', '搁置 API（点位级持久化 + by 记录 + 到期时间戳）',
+    shelveRes.total === 1 && shelveRes.items[0].pointKey === 'P101RUN' && shelveRes.items[0].by === 'e2e-op' && shelveRes.items[0].until > Date.now(),
+    JSON.stringify(shelveRes.items[0]));
+  // 引擎侧验证：重启运行页（loadShelves 在引擎启动时拉取后端搁置列表）
+  await cdp.send('Page.navigate', { url: `${EDITOR_URL}view?drawingId=${created.id}&release=1` });
+  await waitFor(() => cdp.eval(`return !!document.querySelector('le5le-meta2d')?.setMode;`), 30000, 'view page re-ready');
+  await sleep(1000);
+  await publishRepeat({ TE101: 70.5, P101RUN: 1, LT101: 0, FT101: 300 }, 6, 300);
+  await sleep(2000);
+  const prDuringShelve = await (await fetch(`${API}/api/drawings/${created.id}/alarm-events?key=P101RUN`)).json();
+  check('A17b', '搁置期间触发条件满足不产生新事件（引擎启动加载搁置列表）',
+    prDuringShelve.total === 1,
+    JSON.stringify({ prEvents: prDuringShelve.total, total: (await (await fetch(`${API}/api/drawings/${created.id}/alarm-events?limit=1`)).json()).total }));
+  // UI 搁置区显示 + 解除后恢复触发
+  await cdp.eval(`document.querySelector('.alarm-bar').click()`);
+  await sleep(600);
+  const shelveZone = await cdp.eval(`return !!document.querySelector('[data-testid="shelve-zone"]');`);
+  await cdp.eval(`
+    (() => {
+      const btns = Array.from(document.querySelectorAll('.shelve-item button'));
+      const b = btns.find(x => x.textContent.includes('恢复'));
+      if (b) b.click();
+      return !!b;
+    })()
+  `);
+  await sleep(800);
+  const shelveAfter = await (await fetch(`${API}/api/drawings/${created.id}/alarm-shelves`)).json();
+  // 解除后重新推值（digital 报警由值推送驱动评估）→ 恢复触发
+  await publishRepeat({ TE101: 70.5, P101RUN: 1, LT101: 0, FT101: 300 }, 6, 300);
+  const prAfterUnshelve = await waitFor(async () => {
+    const r = await (await fetch(`${API}/api/drawings/${created.id}/alarm-events?key=P101RUN&status=active`)).json();
+    return r.total >= 1 ? r : null;
+  }, 12000, 'alarm re-raised after unshelve');
+  const shelveAudit = await (await fetch(`${API}/api/audit?action=alarm.shelve&drawingId=${created.id}`)).json();
+  const unshelveAudit = await (await fetch(`${API}/api/audit?action=alarm.unshelve&drawingId=${created.id}`)).json();
+  check('A17', '报警搁置全链路（UI 搁置区渲染 → 解除恢复 → 后端清空 → 触发恢复 → shelve/unshelve 审计）',
+    !!shelveZone && shelveAfter.total === 0 && !!prAfterUnshelve && !!shelveAudit.items.length && !!unshelveAudit.items.length,
+    JSON.stringify({ zone: shelveZone, shelves: shelveAfter.total, reRaised: prAfterUnshelve?.total, shelveAudit: shelveAudit.items.length, unshelveAudit: unshelveAudit.items.length }));
+
   // A10：工业图库（编辑器图形面板含工业图库分组且符号数正确）
   await cdp.send('Page.navigate', { url: EDITOR_URL });
   await waitFor(() => cdp.eval(`return !!document.querySelector('le5le-meta2d')?.setMode;`), 30000, 'editor ready');
