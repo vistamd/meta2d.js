@@ -8,15 +8,35 @@ const STROKE = '#4a5568';
 const FILL = '#dbe7f5';
 const FILL2 = '#f0f5fb';
 
+/**
+ * 状态化配色（YWCS 0.5.0）：状态符号的运行/故障变体由基础 SVG 换色生成。
+ * run=绿色系、fault=红色系；stop 即默认浅灰蓝。对比度按 100px 画布尺寸校准。
+ */
+const RUN_FILL = '#95d7a5';
+const RUN_FILL2 = '#dcf3e3';
+const FAULT_FILL = '#f29696';
+const FAULT_FILL2 = '#fbdede';
+
 interface SymbolDef {
   name: string;
   svg: string;
   width?: number;
   height?: number;
+  /** 状态变体（生成后填充）；有值即视为状态符号 */
+  states?: { stop: string; run: string; fault: string };
 }
 
 function wrap(body: string, viewBox = '0 0 64 64'): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}"><g stroke="${STROKE}" stroke-width="2" fill="none">${body}</g></svg>`;
+}
+
+/** 指示灯：灯珠颜色即状态（ off 灰 / run 绿 / fault 红），三态显式定义 */
+function lampSvg(bulb: string): string {
+  return wrap(
+    `<circle cx="32" cy="28" r="12" fill="${bulb}" stroke="${STROKE}"/>
+     <path d="M22 44 L42 44 M26 50 L38 50" />
+     <path d="M26 20 Q32 14 38 20" stroke-width="1.4"/>`
+  );
 }
 
 const defs: SymbolDef[] = [
@@ -267,11 +287,12 @@ const defs: SymbolDef[] = [
   },
   {
     name: '指示灯',
-    svg: wrap(
-      `<circle cx="32" cy="28" r="12" fill="#e37318" stroke="${STROKE}"/>
-       <path d="M22 44 L42 44 M26 50 L38 50" />
-       <path d="M26 20 Q32 14 38 20" stroke-width="1.4"/>`
-    ),
+    svg: lampSvg('#e37318'),
+    states: {
+      stop: lampSvg('#9aa5b1'),
+      run: lampSvg('#2eb872'),
+      fault: lampSvg('#e13d3d'),
+    },
   },
   {
     name: '三色灯柱',
@@ -299,6 +320,31 @@ const defs: SymbolDef[] = [
   },
 ];
 
+/**
+ * 状态符号清单：基础 SVG 的 FILL/FILL2 换色即得 run/fault 变体（stop = 原图）。
+ * 覆盖动力设备、阀门、锅炉与指示灯——运行状态语义明确、交付验收高频符号。
+ * 阀门语义映射：0=关闭（stop 默认色）、1=开启（run 绿）、2=故障（fault 红）。
+ */
+const STATEABLE = new Set([
+  '离心泵', '管道泵', '潜污泵', '电机', '风机', '轴流风机', '空压机', '搅拌器',
+  '闸阀', '蝶阀', '球阀', '止回阀', '电磁阀', '电动调节阀', '安全阀', '减压阀',
+  '锅炉', '指示灯',
+]);
+
+// 为可状态化符号（除指示灯已显式定义）自动生成换色变体
+for (const d of defs) {
+  if (d.states || !STATEABLE.has(d.name)) continue;
+  d.states = {
+    stop: d.svg,
+    run: d.svg
+      .split(`fill="${FILL}"`).join(`fill="${RUN_FILL}"`)
+      .split(`fill="${FILL2}"`).join(`fill="${RUN_FILL2}"`),
+    fault: d.svg
+      .split(`fill="${FILL}"`).join(`fill="${FAULT_FILL}"`)
+      .split(`fill="${FILL2}"`).join(`fill="${FAULT_FILL2}"`),
+  };
+}
+
 const toDataUrl = (svg: string) => 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
 
 export interface SymbolItem {
@@ -311,20 +357,34 @@ export interface SymbolItem {
     width: number;
     height: number;
     name: string;
+    /** 状态符号专属：三态图（data URL），运行态服务据此换图 */
+    symbolStates?: { stop: string; run: string; fault: string };
+    /** 状态符号专属：预置 symbolState 绑定槽（DataPanel 中选点位即完成绑定） */
+    properties?: Array<{ key: string; label: string; type: string }>;
   };
 }
 
-export const industrialSymbols: SymbolItem[] = defs.map((d) => ({
-  name: d.name,
-  svg: d.svg,
-  data: {
+export const industrialSymbols: SymbolItem[] = defs.map((d) => {
+  const data: SymbolItem['data'] = {
     type: 'image' as const,
     image: toDataUrl(d.svg),
     width: d.width ?? 100,
     height: d.height ?? 100,
     name: d.name,
-  },
-}));
+  };
+  if (d.states) {
+    data.symbolStates = {
+      stop: toDataUrl(d.states.stop),
+      run: toDataUrl(d.states.run),
+      fault: toDataUrl(d.states.fault),
+    };
+    data.properties = [
+      { key: 'symbolState', label: '状态值 0停/1运/2故', type: 'integer' },
+    ];
+  }
+  return { name: d.name, svg: d.svg, data };
+});
 
 export const SYMBOL_LIBRARY_NAME = '工业图库';
 export const SYMBOL_COUNT = industrialSymbols.length;
+export const STATE_SYMBOL_COUNT = industrialSymbols.filter((s) => s.data.symbolStates).length;

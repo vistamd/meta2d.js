@@ -24,6 +24,7 @@
               <svg v-else class="l-icon" aria-hidden="true">
                 <use :xlink:href="'#' + elem.icon"></use>
               </svg>
+              <span v-if="elem.data?.symbolStates" class="state-badge">三态</span>
               <p :title="$t(elem.name)">{{ $t(elem.name) }}</p>
             </div>
           </template>
@@ -181,6 +182,18 @@ const handleSearch = () => {
               height: 100%;
               width: 100%;
             }
+          }
+          .state-badge {
+            position: absolute;
+            top: 2px;
+            right: 2px;
+            padding: 0 4px;
+            font-size: 10px;
+            line-height: 16px;
+            color: #fff;
+            background: var(--td-success-color, #2ba471);
+            border-radius: 8px;
+            pointer-events: none;
           }
         }
       }

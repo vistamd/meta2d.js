@@ -43,6 +43,18 @@ function check(id, name, ok, detail = '') {
 
 const post = (p, body) => fetch(API + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
+/** 状态符号三态图（0.5.0 图库状态化）：与 symbols.ts 同口径的内联 SVG data URL */
+const stateSvg = (fill) =>
+  'data:image/svg+xml;utf8,' +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><g stroke="#4a5568" stroke-width="2" fill="none"><circle cx="32" cy="34" r="16" fill="${fill}"/></g></svg>`
+  );
+const SYM_URLS = {
+  stop: stateSvg('#dbe7f5'),
+  run: stateSvg('#95d7a5'),
+  fault: stateSvg('#f29696'),
+};
+
 function sampleDrawing() {
   return {
     name: '报警引擎验证',
@@ -91,6 +103,10 @@ function sampleDrawing() {
         properties: [{ key: 'text', label: '循环泵运行', type: 'bool', bind: { id: 'P101RUN' } }] },
       { id: 'LT', text: '---', x: 460, y: 120, width: 160, height: 44, type: 'text',
         properties: [{ key: 'text', label: '补水箱液位', type: 'float', bind: { id: 'LT101' } }] },
+      // 状态符号（0.5.0 图库状态化）：三态图 + symbolState 绑定槽（绑定 LT101，无报警配置不干扰 A9 计数）
+      { id: 'SYM_PUMP', type: 'image', image: SYM_URLS.stop, x: 60, y: 200, width: 100, height: 100,
+        symbolStates: { stop: SYM_URLS.stop, run: SYM_URLS.run, fault: SYM_URLS.fault },
+        properties: [{ key: 'symbolState', label: '状态值 0停/1运/2故', type: 'integer', bind: { id: 'LT101' } }] },
     ],
   };
 }
@@ -320,6 +336,21 @@ try {
   check('A14', '恢复推数后通信故障报警自动清警（cleared_acked 生命周期完整）',
     !!commCleared && !!commCleared.endedAt && !!commCleared.ackAt,
     JSON.stringify({ state: commCleared?.state, ack: !!commCleared?.ackAt, ended: !!commCleared?.endedAt }));
+
+  // A15：图库符号状态化（P1-6）——rawValueUpdate 驱动状态符号换图（stop/run/fault）
+  // 绑定 LT101（无报警配置）：1=运行（绿）、2=故障（红）、0=停止（默认），互不影响报警事件计数
+  const penImage = () => cdp.eval(`return document.querySelector('le5le-meta2d')?.penMap?.get('SYM_PUMP')?.image || null;`);
+  await publishRepeat({ TE101: 70.5, P101RUN: 0, LT101: 1, FT101: 300 }, 6, 300);
+  const runImg = await waitFor(async () => ((await penImage()) === SYM_URLS.run ? true : null), 12000, 'symbol run state');
+  await publishRepeat({ TE101: 70.5, P101RUN: 0, LT101: 2, FT101: 300 }, 4, 300);
+  const faultImg = await waitFor(async () => ((await penImage()) === SYM_URLS.fault ? true : null), 12000, 'symbol fault state');
+  await publishRepeat({ TE101: 70.5, P101RUN: 0, LT101: 0, FT101: 300 }, 4, 300);
+  const stopImg = await waitFor(async () => ((await penImage()) === SYM_URLS.stop ? true : null), 12000, 'symbol stop state');
+  // 状态切换不产生报警事件（LT101 无报警配置；事件总数维持 A12 之后的 4 = 3 点位事件 + 1 comm 事件）
+  const allAfterState = await (await fetch(`${API}/api/drawings/${created.id}/alarm-events?limit=100`)).json();
+  check('A15', '图库符号状态化（symbolState 绑定：1=run 绿 / 2=fault 红 / 0=stop 默认，rawValueUpdate 驱动换图）',
+    !!runImg && !!faultImg && !!stopImg && allAfterState.total === 4,
+    JSON.stringify({ run: !!runImg, fault: !!faultImg, stop: !!stopImg, total: allAfterState.total }));
 
   // A10：工业图库（编辑器图形面板含工业图库分组且符号数正确）
   await cdp.send('Page.navigate', { url: EDITOR_URL });

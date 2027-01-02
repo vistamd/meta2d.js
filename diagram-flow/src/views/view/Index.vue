@@ -17,6 +17,7 @@ import { loadDrawingWithCredentials } from '../../services/storage/remote';
 import { startLinkMonitor, stopLinkMonitor } from '../../services/linkMonitor';
 import { startAlarmEngine, stopAlarmEngine } from '../../services/alarmEngine';
 import { startHistoryRecorder, stopHistoryRecorder } from '../../services/historyRecorder';
+import { startSymbolState, stopSymbolState } from '../../services/symbolState';
 import {
   clampPollMs,
   startReleaseWatch,
@@ -78,6 +79,7 @@ onMounted(async () => {
       startLinkMonitor(meta2d);
       startAlarmEngine(meta2d, { drawingId });
       startHistoryRecorder(meta2d, { drawingId });
+      startSymbolState(meta2d);
       setTimeout(() => meta2d.fitView(true), 100);
 
       // 发布版运行页：监视发布变化，发布新版本后自动热切换（不整页刷新、保留视图与当前连接凭据注入流程）
@@ -95,6 +97,7 @@ onMounted(async () => {
             startLinkMonitor(meta2d);
             startAlarmEngine(meta2d, { drawingId });
             startHistoryRecorder(meta2d, { drawingId });
+            startSymbolState(meta2d);
             MessagePlugin.success?.(`已更新到发布版本 v${next.version}`);
             console.warn(
               `[release] 热更新完成 v${rec.version} -> v${next.version} (${meta.releaseVersion}), pens=${swapped.penCount}, viewPreserved=${swapped.preservedView}`
@@ -121,6 +124,7 @@ onMounted(async () => {
         startLinkMonitor(meta2d);
         startAlarmEngine(meta2d);
         startHistoryRecorder(meta2d);
+        startSymbolState(meta2d);
 
         setTimeout(() => {
           meta2d.fitView(true); // 自适应视图，留20px边距
@@ -140,6 +144,7 @@ onBeforeUnmount(() => {
   stopLinkMonitor();
   stopAlarmEngine();
   stopHistoryRecorder();
+  stopSymbolState();
 });
 </script>
 <style lang="postcss" scoped>

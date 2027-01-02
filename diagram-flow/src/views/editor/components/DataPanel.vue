@@ -8,7 +8,16 @@
       <div class="pen-info mb-12">
         <t-tag theme="primary" variant="light">{{ pen.id }}</t-tag>
         <span class="ml-8">{{ pen.name || pen.type || $t('未命名图元') }}</span>
+        <t-tag v-if="isStateSymbol" theme="success" variant="light" class="ml-8">{{ $t('状态符号') }}</t-tag>
       </div>
+
+      <t-alert v-if="isStateSymbol" theme="success" class="mb-12">
+        {{
+          $t(
+            '该符号支持三态（停止/运行绿/故障红）。把数据点绑定到 symbolState 属性即可自动换图：0/关/停=停止、1/开/运=运行、2/故障=故障；也可在图元 symbolStateMap 自定义映射。'
+          )
+        }}
+      </t-alert>
 
       <div class="flex between mb-8">
         <label class="title">{{ $t('属性绑定') }} ({{ bindings.length }})</label>
@@ -228,8 +237,10 @@ interface TriggerItem {
 const { selections } = useSelection();
 const pen = computed<Pen | null>(() => (selections.pen as Pen) || null);
 const hasSelection = computed(() => !!pen.value);
+/** 状态符号（0.5.0 图库状态化）：带 symbolStates 三态图的图元 */
+const isStateSymbol = computed(() => !!(pen.value as any)?.symbolStates?.run);
 
-const PROP_KEYS = ['text', 'background', 'fill', 'stroke', 'visible', 'value', 'progress', 'rotate'];
+const PROP_KEYS = ['text', 'background', 'fill', 'stroke', 'visible', 'value', 'progress', 'rotate', 'symbolState'];
 const VALUE_TYPES = ['float', 'integer', 'bool', 'string', 'object', 'array'];
 const OPERATOR_OPTIONS = [
   { value: '>', label: '> 大于' },
