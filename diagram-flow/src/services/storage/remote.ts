@@ -4,6 +4,7 @@
  * 开发/静态联调可通过 VITE_DRAWING_API 指定后端地址。
  */
 import { injectCredentials } from '../sanitize';
+import { authHeaders, notifyUnauthorized } from '../auth';
 
 // 默认随 VITE_BASE_PATH 走同源子路径（如 /hmi/api）；VITE_DRAWING_API 可显式覆盖（含跨域后端）
 const API_BASE = String(
@@ -43,7 +44,7 @@ function headers(): Record<string, string> {
   const h: Record<string, string> = { 'Content-Type': 'application/json' };
   const token = localStorage.getItem('df_api_token');
   if (token) h['X-API-Token'] = token;
-  return h;
+  return { ...h, ...authHeaders() };
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -51,6 +52,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     ...init,
     headers: { ...headers(), ...(init.headers || {}) },
   });
+  if (res.status === 401) notifyUnauthorized();
   const text = await res.text();
   let body: any = {};
   try {

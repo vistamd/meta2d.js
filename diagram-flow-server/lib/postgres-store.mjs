@@ -26,6 +26,7 @@ import {
   alarmStateOf,
   ALARM_EVENTS_CAP,
 } from './alarm-history.mjs';
+import { normalizeUser, normalizeRole, normalizeUsername, sanitizeUser } from './auth.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -210,6 +211,15 @@ export class PostgresStore {
           PRIMARY KEY (drawing_id, point_key, t)
         );
         CREATE INDEX IF NOT EXISTS idx_history_t ON history_points(drawing_id, t);
+        CREATE TABLE IF NOT EXISTS users (
+          username TEXT PRIMARY KEY,
+          password_hash TEXT NOT NULL,
+          role TEXT NOT NULL,
+          created_by TEXT,
+          created_at BIGINT NOT NULL,
+          updated_by TEXT,
+          updated_at BIGINT
+        );
       `);
       if (this.cipher) {
         // 已配置 CREDENTIAL_KEY：把遗留明文凭据行原地加密（幂等；advisory lock 内串行，多实例启动安全）
@@ -890,6 +900,134 @@ export class PostgresStore {
     );
     const items = rows.map((r) => ({ dsId: r.ds_id, pointKey: r.point_key, until: Number(r.until), by: r.by, createdAt: Number(r.created_at) }));
     return { items, total: items.length };
+  }
+
+  // ---- 用户（auth，0.7.0 M1）----
+
+  userRowToUser(r) {
+    return {
+      username: r.username,
+      passwordHash: r.password_hash,
+      role: r.role,
+      createdAt: Number(r.created_at),
+      createdBy: r.created_by || 'system',
+      ...(r.updated_at ? { updatedAt: Number(r.updated_at), updatedBy: r.updated_by || undefined } : {}),
+    };
+  }
+
+  async listUsers() {
+    await this.init();
+    const { rows } = await this.pool.query('SELECT * FROM users ORDER BY created_at ASC');
+    const items = rows.map((r) => sanitizeUser(this.userRowToUser(r)));
+    return { items, total: items.length };
+  }
+
+  async getUserByUsername(username) {
+    await this.init();
+    const key = normalizeUsername(username);
+    if (!key) return null;
+    const { rows } = await this.pool.query('SELECT * FROM users WHERE username = $1', [key]);
+    return rows.length ? sanitizeUser(this.userRowToUser(rows[0])) : null;
+  }
+
+  /** 登录校验用：返回含 passwordHash 的完整记录 */
+  async getUserAuth(username) {
+    await this.init();
+    const key = normalizeUsername(username);
+    if (!key) return null;
+    const { rows } = await this.pool.query('SELECT * FROM users WHERE username = $1', [key]);
+    return rows.length ? this.userRowToUser(rows[0]) : null;
+  }
+
+  async createUser({ username, passwordHash, role, by } = {}) {
+    await this.init();
+    const norm = normalizeUser({ username, passwordHash, role, createdBy: by });
+    if (!norm) throw httpError(400, 'Invalid user input (username / role / passwordHash)');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const dup = await client.query('SELECT 1 FROM users WHERE username = $1', [norm.username]);
+      if (dup.rows.length) throw httpError(409, 'User already exists');
+      await client.query(
+        'INSERT INTO users (username, password_hash, role, created_by, created_at) VALUES ($1, $2, $3, $4, $5)',
+        [norm.username, norm.passwordHash, norm.role, norm.createdBy, norm.createdAt]
+      );
+      await client.query('COMMIT');
+      return sanitizeUser(norm);
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* 忽略回滚失败 */ }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async updateUserPassword(username, passwordHash, by) {
+    await this.init();
+    const key = normalizeUsername(username);
+    if (!key) throw httpError(400, 'Invalid username');
+    if (typeof passwordHash !== 'string' || !passwordHash) throw httpError(400, 'passwordHash required');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const res = await client.query(
+        'UPDATE users SET password_hash = $1, updated_by = $2, updated_at = $3 WHERE username = $4',
+        [passwordHash, String(by || 'system').slice(0, 64), Date.now(), key]
+      );
+      if (!res.rowCount) throw httpError(404, 'User not found');
+      const { rows } = await client.query('SELECT * FROM users WHERE username = $1', [key]);
+      await client.query('COMMIT');
+      return sanitizeUser(this.userRowToUser(rows[0]));
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* 忽略回滚失败 */ }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async updateUserRole(username, role, by) {
+    await this.init();
+    const key = normalizeUsername(username);
+    if (!key) throw httpError(400, 'Invalid username');
+    const normRole = normalizeRole(role);
+    if (!normRole) throw httpError(400, 'Invalid role');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const res = await client.query(
+        'UPDATE users SET role = $1, updated_by = $2, updated_at = $3 WHERE username = $4',
+        [normRole, String(by || 'system').slice(0, 64), Date.now(), key]
+      );
+      if (!res.rowCount) throw httpError(404, 'User not found');
+      const { rows } = await client.query('SELECT * FROM users WHERE username = $1', [key]);
+      await client.query('COMMIT');
+      return sanitizeUser(this.userRowToUser(rows[0]));
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* 忽略回滚失败 */ }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async deleteUser(username) {
+    await this.init();
+    const key = normalizeUsername(username);
+    if (!key) throw httpError(400, 'Invalid username');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const del = await client.query('DELETE FROM users WHERE username = $1', [key]);
+      if (!del.rowCount) throw httpError(404, 'User not found');
+      await client.query('COMMIT');
+      return { username: key, removed: true };
+    } catch (err) {
+      try { await client.query('ROLLBACK'); } catch { /* 忽略回滚失败 */ }
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   // ---- 历史点位 ----

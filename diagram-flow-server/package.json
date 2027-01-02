@@ -1,6 +1,6 @@
 {
   "name": "diagram-flow-store",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "description": "图纸版本、凭据隔离与审计后端服务（file/sqlite 零第三方依赖；PostgreSQL 驱动依赖 pg）",

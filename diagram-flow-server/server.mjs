@@ -3,9 +3,20 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DrawingStore, assertSafeId } from './lib/store.mjs';
+import { DrawingStore, assertSafeId, httpError } from './lib/store.mjs';
 import { SqliteStore } from './lib/sqlite-store.mjs';
 import { PostgresStore } from './lib/postgres-store.mjs';
+import {
+  SessionManager,
+  ROLE_RANK,
+  bearerToken,
+  bootstrapAdmin,
+  hashPassword,
+  normalizeRole,
+  normalizeUsername,
+  passwordPolicyError,
+  verifyPassword,
+} from './lib/auth.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const VERSION_FILE = path.join(__dirname, '../VERSION');
@@ -97,6 +108,9 @@ export function createStore(options = {}) {
 export function createServer(options = {}) {
   const store = createStore(options);
   const apiToken = options.apiToken ?? process.env.API_TOKEN ?? '';
+  /** 用户认证开关（0.7.0 M1）：YWCS_AUTH=on 开启；本批次默认 off，默认翻转排后续批次 */
+  const authEnabled = options.auth ?? String(process.env.YWCS_AUTH || '').toLowerCase() === 'on';
+  const sessions = new SessionManager(options.session);
   const corsOrigins = options.corsOrigins ?? (process.env.CORS_ORIGIN
     ? process.env.CORS_ORIGIN.split(',').map((s) => s.trim()).filter(Boolean)
     : ['http://127.0.0.1:5190', 'http://localhost:5190', 'http://127.0.0.1:5173', 'http://localhost:5173']);
@@ -107,7 +121,7 @@ export function createServer(options = {}) {
       return {
         'Access-Control-Allow-Origin': origin,
         'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type,X-API-Token,X-Site,X-Actor',
+        'Access-Control-Allow-Headers': 'Content-Type,X-API-Token,X-Site,X-Actor,Authorization',
         Vary: 'Origin',
       };
     }
@@ -138,6 +152,7 @@ export function createServer(options = {}) {
           service: 'diagram-flow-store',
           version: APP_VERSION,
           auth: !!apiToken,
+          userAuth: authEnabled ? 'on' : 'off',
           driver: store.driver || 'file',
           credentials: store.credentialsEncrypted ? 'encrypted' : 'plaintext',
         }, headers);
@@ -150,7 +165,40 @@ export function createServer(options = {}) {
         }, headers);
       }
 
-      const actor = actorOf(req, apiToken);
+      // ---- 用户会话解析（auth 开启时）：会话身份优先于 X-Actor ----
+      const sessionUser = authEnabled ? sessions.get(bearerToken(req)) : null;
+      /** 路由守卫：auth 关闭时恒通过；开启时 401（未登录）/403（角色不足） */
+      const requireAuth = (minRole) => {
+        if (!authEnabled) return null;
+        if (!sessionUser) throw httpError(401, 'Unauthorized: login required');
+        if (minRole && ROLE_RANK[sessionUser.role] < ROLE_RANK[minRole]) {
+          throw httpError(403, `Forbidden: requires ${minRole} role`);
+        }
+        return sessionUser;
+      };
+      /** 首次登录前引导 admin（惰性、单次） */
+      let bootstrapPromise = null;
+      const ensureBootstrap = () => {
+        if (!authEnabled) return Promise.resolve(null);
+        if (!bootstrapPromise) {
+          bootstrapPromise = bootstrapAdmin(store)
+            .then((u) => {
+              if (u) {
+                console.log(`[auth] bootstrap admin created: ${u.username} (set YWCS_ADMIN_PASSWORD to override default password)`);
+              }
+              return u;
+            })
+            .catch((err) => {
+              bootstrapPromise = null;
+              throw err;
+            });
+        }
+        return bootstrapPromise;
+      };
+
+      const actor = sessionUser ? sessionUser.username : actorOf(req, apiToken);
+      /** 审计 by：auth on 时恒为会话身份（不可由 body.by / X-Actor 伪造）；off 时保留 legacy 口径（body.by 优先） */
+      const byOf = (b) => (sessionUser ? actor : (b?.by ?? actor));
       const ip = req.socket?.remoteAddress || null;
       /** 审计写入失败不阻断业务，但要留服务端日志 */
       const audit = async (entry) => {
@@ -160,6 +208,104 @@ export function createServer(options = {}) {
           console.error('[AUDIT-ERROR]', err.message);
         }
       };
+
+      // ---- 认证路由（login 公开；logout/me 需会话）----
+      if (pathname === '/api/auth/login' && req.method === 'POST') {
+        await ensureBootstrap();
+        const body = await readBody(req);
+        const username = normalizeUsername(body.username);
+        if (!username || typeof body.password !== 'string') {
+          return send(res, 401, { error: 'Invalid username or password' }, headers);
+        }
+        const rec = await store.getUserAuth(username);
+        let ok = false;
+        try {
+          ok = !!rec && verifyPassword(body.password, rec.passwordHash);
+        } catch (err) {
+          console.error('[AUTH-ERROR]', err.message);
+          ok = false;
+        }
+        if (!ok) {
+          await audit({ action: 'auth.login.failed', detail: { username } });
+          return send(res, 401, { error: 'Invalid username or password' }, headers);
+        }
+        const token = sessions.create(rec);
+        await audit({ action: 'auth.login', detail: { username: rec.username, role: rec.role } });
+        return send(res, 200, { token, user: { username: rec.username, role: rec.role } }, headers);
+      }
+      if (pathname === '/api/auth/logout' && req.method === 'POST') {
+        requireAuth();
+        const t = bearerToken(req);
+        sessions.revoke(t);
+        await audit({ action: 'auth.logout', detail: { username: sessionUser.username } });
+        return send(res, 200, { ok: true }, headers);
+      }
+      if (pathname === '/api/auth/me' && req.method === 'GET') {
+        if (!authEnabled) return send(res, 200, { user: null }, headers); // 匿名态探测
+        const user = requireAuth();
+        return send(res, 200, { user }, headers);
+      }
+
+      // ---- 用户管理（admin；改密允许本人）----
+      if (pathname === '/api/users') {
+        const user = requireAuth('admin');
+        if (req.method === 'GET') {
+          return send(res, 200, await store.listUsers(), headers);
+        }
+        if (req.method === 'POST') {
+          const body = await readBody(req);
+          const policy = passwordPolicyError(body.password);
+          if (policy) return send(res, 400, { error: policy }, headers);
+          const created = await store.createUser({
+            username: body.username,
+            passwordHash: hashPassword(body.password),
+            role: normalizeRole(body.role) || 'operator',
+            by: user.username,
+          });
+          await audit({ action: 'user.create', detail: { username: created.username, role: created.role } });
+          return send(res, 201, created, headers);
+        }
+      }
+      const userMatch = pathname.match(/^\/api\/users\/([^/]+)(\/password|\/role)?$/);
+      if (userMatch) {
+        const user = requireAuth();
+        const target = decodeURIComponent(userMatch[1]);
+        const sub = userMatch[2] || '';
+        const isAdmin = user.role === 'admin';
+        if (!sub && req.method === 'DELETE') {
+          if (!isAdmin) throw httpError(403, 'Forbidden: requires admin role');
+          const admins = (await store.listUsers()).items.filter((u) => u.role === 'admin');
+          if (admins.length <= 1 && admins.some((u) => u.username === target)) {
+            return send(res, 409, { error: 'Cannot delete the last admin' }, headers);
+          }
+          const removed = await store.deleteUser(target);
+          await audit({ action: 'user.delete', detail: { username: target } });
+          return send(res, 200, removed, headers);
+        }
+        if (sub === '/password' && req.method === 'POST') {
+          if (!isAdmin && user.username !== target) {
+            throw httpError(403, 'Forbidden: only self or admin can change password');
+          }
+          const body = await readBody(req);
+          const policy = passwordPolicyError(body.password);
+          if (policy) return send(res, 400, { error: policy }, headers);
+          const updated = await store.updateUserPassword(target, hashPassword(body.password), user.username);
+          await audit({ action: 'user.password.change', detail: { username: target } });
+          return send(res, 200, updated, headers);
+        }
+        if (sub === '/role' && req.method === 'POST') {
+          if (!isAdmin) throw httpError(403, 'Forbidden: requires admin role');
+          const body = await readBody(req);
+          const admins = (await store.listUsers()).items.filter((u) => u.role === 'admin');
+          const targetIsAdmin = admins.some((u) => u.username === target);
+          if (targetIsAdmin && normalizeRole(body.role) !== 'admin' && admins.length <= 1) {
+            return send(res, 409, { error: 'Cannot demote the last admin' }, headers);
+          }
+          const updated = await store.updateUserRole(target, body.role, user.username);
+          await audit({ action: 'user.role.change', detail: { username: target, role: updated.role } });
+          return send(res, 200, updated, headers);
+        }
+      }
 
       // 站点列表（由图纸归属推导）
       if (pathname === '/api/sites' && req.method === 'GET') {
@@ -186,6 +332,7 @@ export function createServer(options = {}) {
           return send(res, 200, { items: await store.list(site ? { site } : {}) }, headers);
         }
         if (req.method === 'POST') {
+          requireAuth('engineer');
           const body = await readBody(req);
           const site = assertSafeId(String(body.site || 'default'), 'site');
           const created = await store.create(body.name, body.data, body.note, site);
@@ -218,6 +365,7 @@ export function createServer(options = {}) {
           return send(res, 200, { drawingId, dsId, credentials: creds }, headers);
         }
         if (req.method === 'PUT') {
+          requireAuth('engineer');
           const body = await readBody(req);
           const saved = await store.saveCredentials(drawingId, dsId, body.credentials ?? body);
           await audit({
@@ -229,6 +377,7 @@ export function createServer(options = {}) {
           return send(res, 200, saved, headers);
         }
         if (req.method === 'DELETE') {
+          requireAuth('engineer');
           const deleted = await store.deleteCredentials(drawingId, dsId);
           await audit({
             site: deleted.site,
@@ -253,6 +402,7 @@ export function createServer(options = {}) {
           return send(res, 200, await store.versions(id, { site }), headers);
         }
         if (action === 'release' && req.method === 'POST') {
+          requireAuth('engineer');
           const body = await readBody(req);
           const released = await store.release(id, body.version, { site });
           await audit({
@@ -271,6 +421,7 @@ export function createServer(options = {}) {
       // 报警事件：/api/drawings/:id/alarm-events（含 /ack 与 /:eventId 恢复）
       const alarmCloseMatch = pathname.match(/^\/api\/drawings\/([^/]+)\/alarm-events\/([^/]+)$/);
       if (alarmCloseMatch && req.method === 'PATCH') {
+        requireAuth('operator');
         const id = decodeURIComponent(alarmCloseMatch[1]);
         assertSafeId(id, 'drawingId');
         const body = await readBody(req);
@@ -283,14 +434,16 @@ export function createServer(options = {}) {
         const isAck = !!alarmMatch[2];
         assertSafeId(id, 'drawingId');
         if (req.method === 'POST' && !isAck) {
+          requireAuth('operator');
           const body = await readBody(req);
           const result = await store.addAlarmEvents(id, body.events ?? [body]);
           return send(res, 201, result, headers);
         }
         if (req.method === 'POST' && isAck) {
+          requireAuth('operator');
           const body = await readBody(req);
           if (!body.eventId) return send(res, 400, { error: 'eventId required' }, headers);
-          const ev = await store.ackAlarmEvent(id, body.eventId, body.by ?? actor);
+          const ev = await store.ackAlarmEvent(id, body.eventId, byOf(body));
           await audit({
             site: ev.site,
             drawingId: id,
@@ -322,20 +475,22 @@ export function createServer(options = {}) {
           return send(res, 200, await store.listAlarmShelves(id), headers);
         }
         if (req.method === 'POST') {
+          requireAuth('operator');
           const body = await readBody(req);
           if (!body.dsId || !body.pointKey) return send(res, 400, { error: 'dsId and pointKey required' }, headers);
-          const result = await store.setAlarmShelve(id, { dsId: body.dsId, pointKey: body.pointKey, hours: body.hours, by: body.by ?? actor });
+          const result = await store.setAlarmShelve(id, { dsId: body.dsId, pointKey: body.pointKey, hours: body.hours, by: byOf(body) });
           await audit({
             site: result.site,
             drawingId: id,
             action: 'alarm.shelve',
-            detail: { dsId: body.dsId, pointKey: body.pointKey, by: body.by ?? actor, hours: body.hours ?? null },
+            detail: { dsId: body.dsId, pointKey: body.pointKey, by: byOf(body), hours: body.hours ?? null },
           });
           return send(res, 201, result, headers);
         }
       }
       const shelveDelMatch = pathname.match(/^\/api\/drawings\/([^/]+)\/alarm-shelves\/([^/]+)\/([^/]+)$/);
       if (shelveDelMatch && req.method === 'DELETE') {
+        requireAuth('operator');
         const id = decodeURIComponent(shelveDelMatch[1]);
         assertSafeId(id, 'drawingId');
         const dsId = decodeURIComponent(shelveDelMatch[2]);
@@ -356,6 +511,7 @@ export function createServer(options = {}) {
         const id = decodeURIComponent(historyMatch[1]);
         assertSafeId(id, 'drawingId');
         if (req.method === 'POST') {
+          requireAuth('operator');
           const body = await readBody(req);
           const result = await store.addHistoryPoints(id, body.points ?? body);
           return send(res, 201, result, headers);
@@ -385,6 +541,7 @@ export function createServer(options = {}) {
           }), headers);
         }
         if (req.method === 'PUT') {
+          requireAuth('engineer');
           const body = await readBody(req);
           const updated = await store.update(id, body.data, body.baseVersion, body.note, { site });
           await audit({
@@ -400,6 +557,7 @@ export function createServer(options = {}) {
           return send(res, 200, updated, headers);
         }
         if (req.method === 'DELETE') {
+          requireAuth('engineer');
           const removed = await store.remove(id, { site });
           await audit({
             site: removed.site,
@@ -442,7 +600,11 @@ export async function start(options = {}) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   start()
     .then(({ server, host, port, store }) => {
-      console.log(`[diagram-flow-store] v${APP_VERSION} listening http://${host}:${port} (driver=${store.driver}, credentials=${store.credentialsEncrypted ? 'encrypted' : 'plaintext'})`);
+      const userAuth = String(process.env.YWCS_AUTH || '').toLowerCase() === 'on' ? 'on' : 'off';
+      console.log(`[diagram-flow-store] v${APP_VERSION} listening http://${host}:${port} (driver=${store.driver}, credentials=${store.credentialsEncrypted ? 'encrypted' : 'plaintext'}, userAuth=${userAuth})`);
+      if (userAuth === 'on') {
+        console.log('[auth] 用户认证已开启（admin 引导在首次登录时执行；默认密码 admin123，可用 YWCS_ADMIN_PASSWORD 覆盖）');
+      }
       if (store.migratedCredentials) {
         console.log(`[diagram-flow-store] migrated ${store.migratedCredentials} legacy plaintext credential(s) to encrypted`);
       }

@@ -4,6 +4,22 @@
 
 ## [Unreleased]
 
+## [0.7.0-α] - 2027-01-02
+
+### 新增（M1 用户体系与强认证）
+- **用户表三驱动持久化**：`users` 存储（file `data/users.json` / sqlite `users` 表 / pg `users` 表同契约：username 唯一主键、passwordHash、role、createdAt/createdBy），方法 `listUsers / getUserByUsername / createUser / updateUserPassword / updateUserRole / deleteUser / getUserAuth`（登录版含哈希，不越出存储层），纳入三驱动契约单测。
+- **登录会话（Bearer）**：`POST /api/auth/login`（错密码 401 + `auth.login.failed` 审计）、`POST /api/auth/logout`（会话失效）、`GET /api/auth/me`（含 auth off 时匿名态探测）。scrypt 密码哈希（随机盐、timingSafeEqual 校验、未知格式拒绝而非静默放行）；进程内会话表滑动续期，TTL 由 `SESSION_TTL_HOURS` 配置（默认 12h）。
+- **角色与路由鉴权**：三级角色 `admin`（用户管理）/ `engineer`（编辑、保存、发布、凭据）/ `operator`（监控、报警确认、搁置、历史）；写路由按角色守卫（未登录 401、角色不足 403），只读 GET 放开；最后一个 admin 不可删除/降级（409）。
+- **首次启动引导 admin**：无用户时惰性创建（首次登录触发），密码 `YWCS_ADMIN_PASSWORD` 可配（缺省 admin123，启动日志提示）。
+- **审计 actor 切换会话身份**：auth 开启时 ack/shelve 等审计 actor 恒为会话用户名，`body.by` / `X-Actor` 不再可覆盖；登录成功/失败/注销写 `auth.login / auth.login.failed / auth.logout` 审计，用户增删与改密写 `user.*` 审计。
+- **前端登录**：全局登录弹窗（任意页面 API 401 自动弹出；登录/当前身份/注销），Bearer 令牌接入两个 API 封装（alarms / storage/remote）；已登录时操作员名恒用会话身份（legacy localStorage 仅未登录回退，兼容期一版）。
+- **开关与兼容**：`YWCS_AUTH=on` 启用；本批次默认 off（存量部署与既有 e2e 零影响），默认翻转排 0.7.0 后续批次。
+
+### 验证
+- 服务端单测新增 `auth.test.mjs`：哈希/规范化/会话 TTL、三驱动 users 契约、HTTP 鉴权全链（401/403/审计 actor/最后 admin 保护/注销失效），含 PostgreSQL 实库。
+- E2E 新增 `auth-e2e.mjs`（A18，纳入默认回归）：UI 401 自动弹窗 → op1 登录 → 历史归档写通 → 角色矩阵 → 审计 actor → 注销失效；`YWCS_ADMIN_PASSWORD` 引导与默认密码拒绝。
+- 版本 0.7.0（VERSION + 三包）。
+
 ## [0.6.0] - 2027-01-02
 
 ### 新增（批次 C：P1-7 / P1-8 / P2 shelve）

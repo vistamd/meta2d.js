@@ -1,6 +1,7 @@
 /**
  * 报警事件与历史点位：前端 API 封装（与 storage/remote.ts 同模式，零依赖）。
  */
+import { authHeaders, notifyUnauthorized } from './auth';
 
 const API_BASE = String(
   (import.meta as any).env?.VITE_DRAWING_API ?? (import.meta as any).env?.BASE_URL ?? ''
@@ -66,7 +67,7 @@ function headers(): Record<string, string> {
   const h: Record<string, string> = { 'Content-Type': 'application/json' };
   const token = localStorage.getItem('df_api_token');
   if (token) h['X-API-Token'] = token;
-  return h;
+  return { ...h, ...authHeaders() };
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -74,6 +75,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     ...init,
     headers: { ...headers(), ...(init.headers || {}) },
   });
+  if (res.status === 401) notifyUnauthorized();
   const text = await res.text();
   let body: any = {};
   try {

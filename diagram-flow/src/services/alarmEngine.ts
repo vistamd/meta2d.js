@@ -14,6 +14,7 @@
 import { reactive } from 'vue';
 import type { Meta2d } from '@meta2d/core';
 import { linkState } from './linkMonitor';
+import { operatorIdentity, currentUser } from './auth';
 import {
   type AlarmEvent,
   type AlarmShelve,
@@ -57,12 +58,14 @@ export const alarmState = reactive<{
 /** 搁置默认时长（小时）；与后端 SHELVE_TIMEOUT_HOURS 默认一致 */
 export const SHELVE_HOURS_DEFAULT = 8;
 
-/** 操作员名（P1-8：确认/搁置审计落真实输入名；localStorage 记忆，默认 operator） */
+/** 操作员名（P1-8；0.7.0 起已登录用户恒用会话用户名，未登录回退 legacy localStorage） */
 const OPERATOR_KEY = 'ywcs_operator';
 export function getOperatorName(): string {
-  return localStorage.getItem(OPERATOR_KEY)?.trim() || 'operator';
+  return operatorIdentity();
 }
 export function setOperatorName(name: string): void {
+  // 会话身份优先：登录状态下操作员名由登录决定，忽略手改（兼容期保留未登录时的手工输入）
+  if (currentUser.value) return;
   const v = name.trim().slice(0, 64);
   if (v) localStorage.setItem(OPERATOR_KEY, v);
   else localStorage.removeItem(OPERATOR_KEY);

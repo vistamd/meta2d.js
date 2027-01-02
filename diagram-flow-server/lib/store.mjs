@@ -24,6 +24,7 @@ import {
   HISTORY_POINTS_CAP,
   HISTORY_COMPACT_BYTES,
 } from './alarm-history.mjs';
+import { normalizeUser, normalizeRole, normalizeUsername, sanitizeUser } from './auth.mjs';
 
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 export const DEFAULT_SITE = 'default';
@@ -101,6 +102,7 @@ export class DrawingStore {
     this.alarmsDir = path.join(this.dataDir, 'alarms');
     this.shelvesDir = path.join(this.dataDir, 'shelves');
     this.historyDir = path.join(this.dataDir, 'history');
+    this.usersPath = path.join(this.dataDir, 'users.json');
     /** 每图纸历史惰性清理节流：drawingId -> 上次保留期清理时间 */
     this.historyPurgeAt = new Map();
     /** 每图纸压实后累计追加行数（估算容量触发压实） */
@@ -656,6 +658,95 @@ export class DrawingStore {
       await writeJsonAtomic(this.shelfPath(drawingId), active).catch(() => {});
     }
     return { site: rec.site, items: active, total: active.length };
+  }
+
+  // ---- 用户（auth，0.7.0 M1）：data/users.json，withLock 串行 ----
+
+  async readUsersUnlocked() {
+    try {
+      const parsed = JSON.parse(await fs.readFile(this.usersPath, 'utf8'));
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      return [];
+    }
+  }
+
+  async listUsers() {
+    const items = (await this.readUsersUnlocked()).map(sanitizeUser);
+    return { items, total: items.length };
+  }
+
+  /** 对外查询（脱敏）；不存在返回 null */
+  async getUserByUsername(username) {
+    const key = normalizeUsername(username);
+    if (!key) return null;
+    const u = (await this.readUsersUnlocked()).find((x) => x?.username === key);
+    return u ? sanitizeUser(u) : null;
+  }
+
+  /** 登录校验用：返回含 passwordHash 的完整记录（不越出存储层对外输出） */
+  async getUserAuth(username) {
+    const key = normalizeUsername(username);
+    if (!key) return null;
+    return (await this.readUsersUnlocked()).find((x) => x?.username === key) || null;
+  }
+
+  async createUser({ username, passwordHash, role, by } = {}) {
+    return this.withLock('users', async () => {
+      const norm = normalizeUser({ username, passwordHash, role, createdBy: by });
+      if (!norm) throw httpError(400, 'Invalid user input (username / role / passwordHash)');
+      const list = await this.readUsersUnlocked();
+      if (list.some((x) => x?.username === norm.username)) throw httpError(409, 'User already exists');
+      list.push(norm);
+      await writeJsonAtomic(this.usersPath, list);
+      return sanitizeUser(norm);
+    });
+  }
+
+  async updateUserPassword(username, passwordHash, by) {
+    return this.withLock('users', async () => {
+      const key = normalizeUsername(username);
+      if (!key) throw httpError(400, 'Invalid username');
+      if (typeof passwordHash !== 'string' || !passwordHash) throw httpError(400, 'passwordHash required');
+      const list = await this.readUsersUnlocked();
+      const u = list.find((x) => x?.username === key);
+      if (!u) throw httpError(404, 'User not found');
+      u.passwordHash = passwordHash;
+      u.updatedBy = String(by || 'system').slice(0, 64);
+      u.updatedAt = Date.now();
+      await writeJsonAtomic(this.usersPath, list);
+      return sanitizeUser(u);
+    });
+  }
+
+  async updateUserRole(username, role, by) {
+    return this.withLock('users', async () => {
+      const key = normalizeUsername(username);
+      if (!key) throw httpError(400, 'Invalid username');
+      const norm = normalizeRole(role);
+      if (!norm) throw httpError(400, 'Invalid role');
+      const list = await this.readUsersUnlocked();
+      const u = list.find((x) => x?.username === key);
+      if (!u) throw httpError(404, 'User not found');
+      u.role = norm;
+      u.updatedBy = String(by || 'system').slice(0, 64);
+      u.updatedAt = Date.now();
+      await writeJsonAtomic(this.usersPath, list);
+      return sanitizeUser(u);
+    });
+  }
+
+  async deleteUser(username) {
+    return this.withLock('users', async () => {
+      const key = normalizeUsername(username);
+      if (!key) throw httpError(400, 'Invalid username');
+      const list = await this.readUsersUnlocked();
+      const next = list.filter((x) => x?.username !== key);
+      if (next.length === list.length) throw httpError(404, 'User not found');
+      await writeJsonAtomic(this.usersPath, next);
+      return { username: key, removed: true };
+    });
   }
 
   // ---- 历史点位（文件驱动：JSONL 追加写 + 惰性压实；同 (key,t) 后写胜出；容量/保留统一口径） ----

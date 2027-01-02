@@ -149,10 +149,17 @@
     </div>
   </t-drawer>
 
-  <t-dialog v-model:visible="operatorVisible" header="操作员名" width="360px" @confirm="confirmOperator">
+  <t-dialog v-model:visible="operatorVisible" :header="sessionUser ? '当前身份' : '操作员名'" width="360px" :footer="!sessionUser" @confirm="confirmOperator">
     <div class="operator-form">
-      <t-input v-model="operatorInput" size="small" placeholder="确认/搁置审计将记录该名字" maxlength="64" />
-      <div class="operator-tip">保存在本机浏览器，交付环境接入用户体系后替换为真实身份。</div>
+      <template v-if="sessionUser">
+        <div class="operator-tip" data-testid="operator-session">
+          已登录：<b>{{ sessionUser.username }}</b>（{{ ROLE_LABEL[sessionUser.role] }}）—— 确认/搁置审计将记录该身份。
+        </div>
+      </template>
+      <template v-else>
+        <t-input v-model="operatorInput" size="small" placeholder="确认/搁置审计将记录该名字" maxlength="64" />
+        <div class="operator-tip">保存在本机浏览器，服务端开启用户认证后将以登录身份为准。</div>
+      </template>
     </div>
   </t-dialog>
 </template>
@@ -180,6 +187,7 @@ import {
   type AlarmLevel,
   type AlarmShelve,
 } from '../../../services/alarms';
+import { currentUser, ROLE_LABEL } from '../../../services/auth';
 
 const props = defineProps<{ drawingId?: string | null }>();
 
@@ -207,19 +215,24 @@ function isShelved(ev: AlarmEvent): boolean {
   return isShelvedPoint(ev.dsId, ev.pointKey);
 }
 
-// ---- 操作员名（P1-8） ----
+// ---- 操作员名（P1-8；0.7.0：已登录恒用会话身份） ----
 const operatorName = ref(getOperatorName());
 const operatorVisible = ref(false);
 const operatorInput = ref('');
+const sessionUser = currentUser;
 function openOperator() {
   operatorInput.value = operatorName.value;
   operatorVisible.value = true;
 }
 function confirmOperator() {
+  if (sessionUser.value) return; // 会话身份不可改
   setOperatorName(operatorInput.value);
   operatorName.value = getOperatorName();
   void MessagePlugin.success('操作员名已保存');
 }
+watch(currentUser, () => {
+  operatorName.value = getOperatorName();
+});
 
 // ---- 搁置（P2 shelve） ----
 function shelveLabel(s: AlarmShelve): string {

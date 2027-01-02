@@ -29,6 +29,7 @@ import {
   alarmStateOf,
   ALARM_EVENTS_CAP,
 } from './alarm-history.mjs';
+import { normalizeUser, normalizeRole, normalizeUsername, sanitizeUser } from './auth.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -164,6 +165,15 @@ export class SqliteStore {
         PRIMARY KEY (drawing_id, point_key, t)
       );
       CREATE INDEX IF NOT EXISTS idx_history_t ON history_points(drawing_id, t);
+      CREATE TABLE IF NOT EXISTS users (
+        username TEXT PRIMARY KEY,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL,
+        created_by TEXT,
+        created_at INTEGER NOT NULL,
+        updated_by TEXT,
+        updated_at INTEGER
+      );
     `);
   }
 
@@ -678,6 +688,90 @@ export class SqliteStore {
       .all(drawingId);
     const items = rows.map((r) => ({ dsId: r.ds_id, pointKey: r.point_key, until: r.until, by: r.by, createdAt: r.created_at }));
     return { items, total: items.length };
+  }
+
+  // ---- 用户（auth，0.7.0 M1）----
+
+  userRowToUser(r) {
+    return {
+      username: r.username,
+      passwordHash: r.password_hash,
+      role: r.role,
+      createdAt: r.created_at,
+      createdBy: r.created_by || 'system',
+      ...(r.updated_at ? { updatedAt: r.updated_at, updatedBy: r.updated_by || undefined } : {}),
+    };
+  }
+
+  async listUsers() {
+    const rows = this.db.prepare('SELECT * FROM users ORDER BY created_at ASC').all();
+    const items = rows.map((r) => sanitizeUser(this.userRowToUser(r)));
+    return { items, total: items.length };
+  }
+
+  async getUserByUsername(username) {
+    const key = normalizeUsername(username);
+    if (!key) return null;
+    const r = this.db.prepare('SELECT * FROM users WHERE username = ?').get(key);
+    return r ? sanitizeUser(this.userRowToUser(r)) : null;
+  }
+
+  /** 登录校验用：返回含 passwordHash 的完整记录 */
+  async getUserAuth(username) {
+    const key = normalizeUsername(username);
+    if (!key) return null;
+    const r = this.db.prepare('SELECT * FROM users WHERE username = ?').get(key);
+    return r ? this.userRowToUser(r) : null;
+  }
+
+  async createUser({ username, passwordHash, role, by } = {}) {
+    const norm = normalizeUser({ username, passwordHash, role, createdBy: by });
+    if (!norm) throw httpError(400, 'Invalid user input (username / role / passwordHash)');
+    return this.tx(() => {
+      const dup = this.db.prepare('SELECT 1 FROM users WHERE username = ?').get(norm.username);
+      if (dup) throw httpError(409, 'User already exists');
+      this.db
+        .prepare('INSERT INTO users (username, password_hash, role, created_by, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(norm.username, norm.passwordHash, norm.role, norm.createdBy, norm.createdAt);
+      return sanitizeUser(norm);
+    });
+  }
+
+  async updateUserPassword(username, passwordHash, by) {
+    const key = normalizeUsername(username);
+    if (!key) throw httpError(400, 'Invalid username');
+    if (typeof passwordHash !== 'string' || !passwordHash) throw httpError(400, 'passwordHash required');
+    return this.tx(() => {
+      const res = this.db
+        .prepare('UPDATE users SET password_hash = ?, updated_by = ?, updated_at = ? WHERE username = ?')
+        .run(passwordHash, String(by || 'system').slice(0, 64), Date.now(), key);
+      if (!res.changes) throw httpError(404, 'User not found');
+      return sanitizeUser(this.userRowToUser(this.db.prepare('SELECT * FROM users WHERE username = ?').get(key)));
+    });
+  }
+
+  async updateUserRole(username, role, by) {
+    const key = normalizeUsername(username);
+    if (!key) throw httpError(400, 'Invalid username');
+    const normRole = normalizeRole(role);
+    if (!normRole) throw httpError(400, 'Invalid role');
+    return this.tx(() => {
+      const res = this.db
+        .prepare('UPDATE users SET role = ?, updated_by = ?, updated_at = ? WHERE username = ?')
+        .run(normRole, String(by || 'system').slice(0, 64), Date.now(), key);
+      if (!res.changes) throw httpError(404, 'User not found');
+      return sanitizeUser(this.userRowToUser(this.db.prepare('SELECT * FROM users WHERE username = ?').get(key)));
+    });
+  }
+
+  async deleteUser(username) {
+    const key = normalizeUsername(username);
+    if (!key) throw httpError(400, 'Invalid username');
+    return this.tx(() => {
+      const del = this.db.prepare('DELETE FROM users WHERE username = ?').run(key);
+      if (!del.changes) throw httpError(404, 'User not found');
+      return { username: key, removed: true };
+    });
   }
 
   // ---- 历史点位 ----
