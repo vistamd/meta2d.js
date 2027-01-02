@@ -54,7 +54,28 @@
         </div>
 
         <!-- 连接配置（按类型动态字段） -->
-        <div class="sub-title mt-12">{{ $t('连接配置 connectConfig') }}</div>
+        <div class="sub-title mt-12 flex between">
+          <span>{{ $t('连接配置 connectConfig') }}</span>
+          <t-button
+            size="small"
+            theme="primary"
+            variant="outline"
+            class="test-conn-btn"
+            :loading="testingId === ds.id"
+            @click="runTest(ds)"
+          >
+            <template #icon><check-icon /></template>{{ $t('测试连接') }}
+          </t-button>
+        </div>
+        <div
+          v-if="testResults[ds.id]"
+          class="test-conn-result mt-8"
+          :class="testResults[ds.id].ok ? 'is-ok' : 'is-fail'"
+        >
+          <b>{{ testResults[ds.id].ok ? $t('成功') : $t('失败') }}</b>
+          <span class="test-msg">{{ testResults[ds.id].message }}</span>
+          <span class="test-ms">{{ testResults[ds.id].elapsedMs }} ms</span>
+        </div>
         <template v-if="ds.type === 'MQTT'">
           <div class="form-item mt-8">
             <label class="form-title">url</label>
@@ -151,6 +172,9 @@
           <t-button size="small" theme="primary" variant="text" class="ml-8" @click="addPoint(ds)">
             <template #icon><add-icon /></template>{{ $t('加点') }}
           </t-button>
+          <t-button size="small" theme="default" variant="text" class="ml-8 import-csv-btn" @click="openImport(ds)">
+            {{ $t('导入 CSV') }}
+          </t-button>
         </div>
         <div class="pt-list mt-8">
           <div v-for="(row, ri) in ds.dataPoints || []" :key="ri" class="pt-card">
@@ -174,12 +198,79 @@
         </div>
       </t-collapse-panel>
     </t-collapse>
+
+    <t-dialog
+      v-model:visible="importVisible"
+      header="导入点位表 CSV"
+      width="560px"
+      :footer="false"
+    >
+      <div class="csv-import-dialog">
+        <div class="csv-row">
+          <label>{{ $t('目标数据源') }}</label>
+          <span><b>{{ importDs?.name }}</b> ({{ importDs?.id }})</span>
+        </div>
+        <div class="csv-row">
+          <label>{{ $t('CSV 文件') }}</label>
+          <input type="file" accept=".csv,.txt,text/csv" class="csv-file-input" @change="onCsvFile" />
+        </div>
+        <div class="csv-row">
+          <label>{{ $t('或粘贴内容') }}</label>
+          <textarea
+            v-model="importText"
+            class="csv-import-text"
+            rows="7"
+            placeholder="key,type,name&#10;TE101,float,一次供水温度&#10;PT101,float,一次供水压力"
+          ></textarea>
+        </div>
+        <div class="csv-row">
+          <label>{{ $t('导入方式') }}</label>
+          <t-radio-group v-model="importMode" class="csv-import-mode">
+            <t-radio value="append">{{ $t('追加（跳过重复 key）') }}</t-radio>
+            <t-radio value="merge">{{ $t('合并（同 key 更新）') }}</t-radio>
+            <t-radio value="replace">{{ $t('覆盖（替换整表）') }}</t-radio>
+          </t-radio-group>
+        </div>
+        <div class="csv-preview" v-if="importText.trim()">
+          <div class="csv-preview-title">{{ $t('解析预览') }}</div>
+          <div class="csv-stats">
+            <span>{{ $t('有效点位') }} <b>{{ preview.rows.length }}</b></span>
+            <span>{{ $t('数据行') }} {{ preview.totalRows }}</span>
+            <span v-if="preview.duplicateKeys.length">{{ $t('表内重复') }} {{ preview.duplicateKeys.length }}</span>
+            <span v-if="preview.invalidKeys">{{ $t('非法 key') }} {{ preview.invalidKeys }}</span>
+            <span v-if="preview.fallbackTypeRows">{{ $t('类型回退 float') }} {{ preview.fallbackTypeRows }}</span>
+          </div>
+          <div class="csv-sample" v-if="preview.rows.length">
+            <code v-for="p in preview.rows.slice(0, 6)" :key="p.key">
+              {{ p.key }} · {{ p.type }}{{ p.name ? ' · ' + p.name : '' }}
+            </code>
+          </div>
+        </div>
+        <div class="csv-actions">
+          <t-button size="small" variant="text" @click="downloadPointCsvTemplate">
+            {{ $t('下载 CSV 模板') }}
+          </t-button>
+          <span class="csv-spacer"></span>
+          <t-button size="small" variant="outline" @click="importVisible = false">{{ $t('取消') }}</t-button>
+          <t-button
+            size="small"
+            theme="primary"
+            class="csv-import-confirm"
+            :disabled="!preview.rows.length"
+            @click="confirmImport"
+          >
+            {{ $t('确认导入') }}（{{ preview.rows.length }} {{ $t('点') }}）
+          </t-button>
+        </div>
+      </div>
+    </t-dialog>
   </div>
 </template>
 
 <script lang="ts" setup>
-import { onMounted, ref, h, resolveComponent } from 'vue';
-import { AddIcon } from 'tdesign-icons-vue-next';
+import { computed, onMounted, reactive, ref, h, resolveComponent } from 'vue';
+import { AddIcon, CheckIcon } from 'tdesign-icons-vue-next';
+import { MessagePlugin } from 'tdesign-vue-next';
 import type { Datasource, DataPoint } from '@meta2d/core';
 import {
   useDatasources,
@@ -192,9 +283,66 @@ import {
   makeDefaultDatasource,
 } from '../services/datasources';
 import { emitter } from '../services/emitter';
+import { testDatasourceConnection, type ConnectionTestResult } from '../services/connectionTest';
+import {
+  parsePointCsv,
+  applyPointImport,
+  downloadPointCsvTemplate,
+  type PointImportMode,
+} from '../services/pointCsv';
 
 const store = useDatasources();
 const expanded = ref<string[]>([]);
+
+const testingId = ref('');
+const testResults = reactive<Record<string, ConnectionTestResult>>({});
+
+async function runTest(ds: Datasource) {
+  testingId.value = ds.id;
+  delete testResults[ds.id];
+  try {
+    const res = await testDatasourceConnection(ds);
+    testResults[ds.id] = res;
+    if (res.ok) await MessagePlugin.success(res.message);
+    else await MessagePlugin.error(res.message);
+  } finally {
+    if (testingId.value === ds.id) testingId.value = '';
+  }
+}
+
+const importVisible = ref(false);
+const importDs = ref<Datasource | null>(null);
+const importText = ref('');
+const importMode = ref<PointImportMode>('append');
+const preview = computed(() => parsePointCsv(importText.value));
+
+function openImport(ds: Datasource) {
+  importDs.value = ds;
+  importText.value = '';
+  importMode.value = 'append';
+  importVisible.value = true;
+}
+
+function onCsvFile(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    importText.value = String(reader.result || '');
+  };
+  reader.readAsText(file, 'utf-8');
+  input.value = '';
+}
+
+function confirmImport() {
+  if (!importDs.value || !preview.value.rows.length) return;
+  const stats = applyPointImport(importDs.value, preview.value, importMode.value);
+  importVisible.value = false;
+  void MessagePlugin.success(
+    `点位导入完成：新增 ${stats.added}，更新 ${stats.updated}，跳过 ${stats.skipped}，共 ${stats.total} 点`,
+  );
+}
 
 const DS_TYPES = ['MQTT', 'WebSocket', 'HTTP', 'SSE', 'SQL', 'IOT'];
 const POINT_TYPES = ['float', 'integer', 'bool', 'string', 'object', 'array'];
@@ -334,6 +482,20 @@ emitter.on('open', () => {
     align-items: center;
   }
   .pt-line :deep(.t-select__wrap), .pt-line :deep(.t-input__wrap), .pt-card :deep(.t-input__wrap) { width: 100%; min-width: 0; }
+  .test-conn-result {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: 4px;
+    font-size: 11px;
+    line-height: 1.5;
+    .test-msg { flex: 1 1 140px; word-break: break-word; }
+    .test-ms { color: var(--color-desc); white-space: nowrap; }
+    &.is-ok { background: rgba(0, 168, 112, 0.08); color: #008a5e; border: 1px solid rgba(0, 168, 112, 0.25); }
+    &.is-fail { background: rgba(213, 60, 60, 0.08); color: #d54941; border: 1px solid rgba(213, 60, 60, 0.25); }
+  }
   .cred-tip {
     font-size: 11px;
     color: var(--color-desc);
@@ -352,5 +514,54 @@ emitter.on('open', () => {
     border-radius: 0 4px 4px 0;
     code { color: var(--color-primary); }
   }
+}
+</style>
+
+<style lang="postcss">
+/* t-dialog 挂载到 body，弹窗内部样式需全局作用域 */
+.csv-import-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12px;
+  .csv-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    > label { font-weight: 600; color: var(--color-text-secondary); }
+  }
+  .csv-file-input { font-size: 12px; }
+  .csv-import-text {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 8px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    border: 1px solid var(--color-border);
+    border-radius: 4px;
+    resize: vertical;
+    background: var(--color-bg-container);
+    color: var(--color-text-primary);
+  }
+  .csv-import-mode { display: flex; flex-wrap: wrap; gap: 12px; }
+  .csv-preview {
+    padding: 8px 10px;
+    border-radius: 4px;
+    background: rgba(69, 131, 255, 0.06);
+    border-left: 2px solid var(--color-primary);
+  }
+  .csv-preview-title { font-weight: 600; margin-bottom: 4px; }
+  .csv-stats { display: flex; flex-wrap: wrap; gap: 12px; color: var(--color-desc); }
+  .csv-stats b { color: var(--color-primary); }
+  .csv-sample { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .csv-sample code {
+    padding: 2px 6px;
+    border-radius: 3px;
+    background: var(--color-bg-container);
+    font-size: 11px;
+  }
+  .csv-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .csv-spacer { flex: 1; }
 }
 </style>

@@ -88,7 +88,8 @@ pnpm --filter diagram-flow-e2e test:backup
 - `static-server.mjs`：静态服务 `diagram-flow/dist`，并把 `/api/*` 代理到图纸后端
 - `run-all.mjs`：顺序运行套件并汇总（默认不含 `stress`，用 `all` 或显式指定）
 - `lib/pg-temp.mjs`：临时 PostgreSQL 实例（initdb + 随机端口 postgres 子进程，未设 `DATABASE_URL` 时的回退方案，退出清理；Docker 方式见 `../diagram-flow-server/docker-compose.yml`）
-- `e2e.mjs` / `delivery-e2e.mjs` / `link-e2e.mjs` / `hot-update-e2e.mjs` / `store-e2e.mjs` / `silent-e2e.mjs` / `stress.mjs`
+- `e2e.mjs` / `delivery-e2e.mjs` / `link-e2e.mjs` / `hot-update-e2e.mjs` / `store-e2e.mjs` / `silent-e2e.mjs` / `usability-e2e.mjs` / `stress.mjs`
+- `usability-e2e.mjs`：内置换热站示例一键载入、图元数据面板解析、快捷键弹窗、空态入口、真实 MQTT 推数联动、数据源测试连接（成功/失败/临时客户端释放）与点位表 CSV 导入（追加去重/类型回退/覆盖）（14 项，纳入默认 `run-all.mjs`；结果写 `outputs/usability-e2e-report.json`、`outputs/usability-e2e-screenshot.png`，命令 `pnpm --filter diagram-flow-e2e test:usability`）
 - `pg-e2e.mjs` / `pg-stress.mjs`：PostgreSQL 驱动调度（`DATABASE_URL` 外部库或临时实例，执行后清理 schema/实例）
 - `deploy-rehearsal.mjs` / `deploy-rehearsal.conf`：HTTPS/WSS + 子路径 `/hmi/` 部署演练与 Nginx 模板（不纳入默认 `run-all.mjs`，需先以 `VITE_BASE_PATH=/hmi/` 构建 `dist`）
 - `backup-restore-e2e.mjs`：三驱动备份恢复演练（不纳入默认 `run-all.mjs`；PostgreSQL 用独立 `PGSCHEMA`，结束清理）

@@ -17,6 +17,9 @@
           <t-dropdown-item @click="newFile">
             <a>{{ $t('新建文件') }}</a>
           </t-dropdown-item>
+          <t-dropdown-item @click="loadSampleDrawing">
+            <a>{{ $t('载入换热站示例') }}</a>
+          </t-dropdown-item>
           <t-dropdown-item>
             <a @click="showFileListDialog">{{ $t('打开文件') }}</a>
           </t-dropdown-item>
@@ -143,7 +146,7 @@
         <a> {{ $t('帮助') }} </a>
         <t-dropdown-menu>
           <t-dropdown-item>
-            <a>{{ $t('快捷键') }}</a>
+            <a @click="shortcutsVisible = true">{{ $t('快捷键') }}</a>
           </t-dropdown-item>
           <t-dropdown-item>
             <a href="https://github.com/le5le-com/meta2d.js" target="_blank" rel="noopener">
@@ -193,6 +196,11 @@
     </div>
     <div v-if="currentPageFiles.length === 0" class="empty-tip">
       {{ $t('暂无文件') }}
+      <div class="empty-tip-action">
+        <t-button size="small" theme="primary" variant="outline" @click="loadSampleDrawing">
+          {{ $t('载入换热站示例') }}
+        </t-button>
+      </div>
     </div>
     <t-pagination
       v-model="pageConfig.current"
@@ -233,6 +241,35 @@
       </div>
     </div>
   </t-dialog>
+
+  <t-dialog v-model:visible="shortcutsVisible" :header="$t('快捷键')" :footer="false" width="560px">
+    <div class="shortcut-dialog">
+      <div class="about-block">
+        <div class="about-title">文件与运行</div>
+        <div v-for="item in shortcutGroups.file" :key="item.keys" class="shortcut-row">
+          <span>{{ $t(item.label) }}</span>
+          <span class="shortcut-keys">
+            <template v-for="(k, ki) in item.keys.split(' + ')" :key="k">
+              <span v-if="ki > 0" class="shortcut-plus">+</span>
+              <kbd>{{ k }}</kbd>
+            </template>
+          </span>
+        </div>
+      </div>
+      <div class="about-block">
+        <div class="about-title">编辑</div>
+        <div v-for="item in shortcutGroups.edit" :key="item.keys" class="shortcut-row">
+          <span>{{ $t(item.label) }}</span>
+          <span class="shortcut-keys">
+            <template v-for="(k, ki) in item.keys.split(' + ')" :key="k">
+              <span v-if="ki > 0" class="shortcut-plus">+</span>
+              <kbd>{{ k }}</kbd>
+            </template>
+          </span>
+        </div>
+      </div>
+    </div>
+  </t-dialog>
 </template>
 
 <script lang="ts" setup>
@@ -257,12 +294,36 @@ import { sanitizeDrawing, extractCredentials } from '../../services/sanitize';
 import { readFile } from '../../services/file';
 import { useSelection, SelectionMode } from './services/selections';
 import { emitter } from './services/emitter';
+import { createHeatStationDrawing, SAMPLE_DRAWING_NAME } from './services/sampleDrawing';
 import BrandLogo from '../../components/BrandLogo.vue';
 import { BRAND, UPSTREAM } from '../../brand';
 const appVersion = __APP_VERSION__;
 const appBuild = __APP_BUILD__;
 const baseUrl = import.meta.env.BASE_URL;
 const aboutVisible = ref(false);
+const shortcutsVisible = ref(false);
+const shortcutGroups = {
+  file: [
+    { label: '保存', keys: 'Ctrl + S' },
+    { label: '另存为', keys: 'Ctrl + Shift + S' },
+    { label: '打开文件', keys: 'Ctrl + O' },
+    { label: '运行（预览）', keys: 'Ctrl + Alt + Enter' },
+    { label: '下载文件', keys: 'Ctrl + Shift + E' },
+  ],
+  edit: [
+    { label: '撤销', keys: 'Ctrl + Z' },
+    { label: '重做', keys: 'Ctrl + Y' },
+    { label: '剪切', keys: 'Ctrl + X' },
+    { label: '复制', keys: 'Ctrl + C' },
+    { label: '粘贴', keys: 'Ctrl + V' },
+    { label: '全选', keys: 'Ctrl + A' },
+    { label: '删除', keys: 'Delete' },
+    { label: '搜索图元', keys: 'Ctrl + F' },
+    { label: '重命名图元', keys: 'Ctrl + R' },
+    { label: '格式刷', keys: 'Ctrl + Shift + C' },
+    { label: '展开全部图层', keys: 'Alt + L' },
+  ],
+};
 const { selections } = useSelection();
 
 const router = useRouter();
@@ -399,6 +460,20 @@ const newFile = () => {
     path: route.path,
     query: {},
   });
+};
+
+/** 一键载入内置换热站工艺示例（含 MQTT 数据源、点位、绑定与触发器，不覆盖已保存文件） */
+const loadSampleDrawing = () => {
+  const editor = document.querySelector('le5le-meta2d') as Meta2d | null;
+  if (!editor) {
+    MessagePlugin.error(t('编辑器还未加载'));
+    return;
+  }
+  open(JSON.stringify(createHeatStationDrawing()), true);
+  setTimeout(() => editor.fitView(true, 10), 0);
+  MessagePlugin.success(
+    t(`已载入「${SAMPLE_DRAWING_NAME}」：在「画布 → 数据」修改 MQTT 地址后重新打开图纸并切换运行模式即可联动`)
+  );
 };
 
 const openFile = async (name: string) => {
@@ -833,9 +908,57 @@ function changeLanguage(v) {
 .empty-tip {
   height: 20vh;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 12px;
   color: var(--color-gray);
+}
+.empty-tip-action {
+  display: flex;
+  justify-content: center;
+}
+.shortcut-dialog {
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--color-darkgray, #333);
+  .about-block {
+    margin-top: 12px;
+  }
+  .about-title {
+    font-weight: 600;
+    margin-bottom: 6px;
+  }
+  .shortcut-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 5px 0;
+    border-bottom: 1px solid rgba(128, 128, 128, 0.12);
+  }
+  kbd {
+    display: inline-block;
+    min-width: 24px;
+    padding: 1px 7px;
+    margin-left: 4px;
+    border: 1px solid rgba(128, 128, 128, 0.35);
+    border-bottom-width: 2px;
+    border-radius: 4px;
+    background: #f5f7fa;
+    font-family: inherit;
+    font-size: 12px;
+    text-align: center;
+    color: var(--color-darkgray, #333);
+  }
+  .shortcut-keys {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .shortcut-plus {
+    color: var(--color-gray, #888);
+    font-size: 12px;
+  }
 }
 .about {
   font-size: 13px;

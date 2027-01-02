@@ -1,6 +1,6 @@
 /**
  * 顺序运行端到端套件：
- *   node run-all.mjs                      默认功能套件（e2e / delivery-e2e / link-e2e / hot-update-e2e / store-e2e / silent-e2e）
+ *   node run-all.mjs                      默认功能套件（e2e / delivery-e2e / link-e2e / hot-update-e2e / store-e2e / silent-e2e / usability-e2e）
  *   node run-all.mjs all                  含压测（stress）
  *   node run-all.mjs hot-update-e2e       只跑指定套件（可多个，顺序执行）
  */
@@ -15,8 +15,8 @@ if (!fs.existsSync(path.join(distDir, 'index.html'))) {
   process.exit(1);
 }
 
-const ALL_SUITES = ['e2e', 'delivery-e2e', 'link-e2e', 'hot-update-e2e', 'store-e2e', 'silent-e2e', 'stress'];
-const DEFAULT_SUITES = ['e2e', 'delivery-e2e', 'link-e2e', 'hot-update-e2e', 'store-e2e', 'silent-e2e'];
+const ALL_SUITES = ['e2e', 'delivery-e2e', 'link-e2e', 'hot-update-e2e', 'store-e2e', 'silent-e2e', 'usability-e2e', 'stress'];
+const DEFAULT_SUITES = ['e2e', 'delivery-e2e', 'link-e2e', 'hot-update-e2e', 'store-e2e', 'silent-e2e', 'usability-e2e'];
 const names = process.argv.slice(2).filter((a) => !a.startsWith('-'));
 const suites = names.length
   ? names.flatMap((n) => (n === 'all' ? ALL_SUITES : [n]))
